@@ -1,0 +1,3 @@
+[submodule "external/pyboreas"]
+	path = external/pyboreas
+	url = git@github.com:utiasASRL/pyboreas.git
