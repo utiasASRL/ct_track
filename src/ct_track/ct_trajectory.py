@@ -1,0 +1,177 @@
+"""Continuous-time trajectory optimization over Track objects."""
+import os
+
+import numpy as np
+import yaml
+from pyboreas.utils.utils import get_inverse_tf
+from pylgmath import Transformation, se3op
+from pysteam.evaluable import vspace as vspaceev
+from pysteam.evaluable.se3 import SE3StateVar, se3_error
+from pysteam.evaluable.vspace import VSpaceStateVar
+from pysteam.problem import (
+    OptimizationProblem,
+    StaticNoiseModel,
+    L2LossFunc,
+    CauchyLossFunc,
+    WeightedLeastSquareCostTerm,
+)
+from pysteam.solver import GaussNewtonSolver, DoglegGaussNewtonSolver, LevMarqGaussNewtonSolver
+from pysteam.trajectory import Time
+from pysteam.trajectory.const_vel import Interface as TrajectoryInterface
+
+from .data_types import Box, Track, TrackSet
+
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config", "optimization.yaml")
+
+SOLVERS = {
+    "gauss_newton": GaussNewtonSolver,
+    "dogleg": DoglegGaussNewtonSolver,
+    "lev_marq": LevMarqGaussNewtonSolver,
+}
+
+# Rotation by pi about the box z-axis, used to flip an ambiguous heading.
+_ROT_Z_PI = np.diag([-1.0, -1.0, 1.0, 1.0])
+
+
+def load_config(path=DEFAULT_CONFIG_PATH):
+    with open(path) as f:
+        return yaml.safe_load(f)
+
+
+def optimize_all_tracks(track_set, config=None):
+    """Return a TrackSet holding every input track plus its optimized copy."""
+    if config is None:
+        config = load_config()
+    result = TrackSet()
+    for track in track_set.tracks.values():
+        result.add_track(track)
+        result.add_track(optimize_track(track, config))
+    return result
+
+
+def _wrap(angle):
+    """Wrap an angle to [-pi, pi)."""
+    return (angle + np.pi) % (2 * np.pi) - np.pi
+
+
+def _disambiguated_states(track):
+    """Yield (timestamp, T_i_b, velocity) per box, with +/- pi heading
+    ambiguity resolved against the previous yaw while velocity measurements
+    are too small to be trusted."""
+    prev_yaw = None
+    recent_vel = []
+    num_non_zero_vel = 0
+    for box in sorted(track.boxes.values(), key=lambda b: b.timestamp):
+        pose = np.array(box.pose)
+        vx = float(box.velocity[0, 0])
+        yaw = float(se3op.tran2vec(pose)[5, 0])
+        if prev_yaw is not None and num_non_zero_vel < 3:
+            # Check +/- pi to resolve direction ambiguity; choose the yaw
+            # closest to the previous one
+            yaw_plus = _wrap(yaw + np.pi)
+            yaw_minus = _wrap(yaw - np.pi)
+            if abs(yaw_plus - prev_yaw) < abs(yaw - prev_yaw):
+                pose = pose @ _ROT_Z_PI
+                yaw = yaw_plus
+            elif abs(yaw_minus - prev_yaw) < abs(yaw - prev_yaw):
+                pose = pose @ _ROT_Z_PI
+                yaw = yaw_minus
+        prev_yaw = yaw
+        yield box.timestamp, pose, np.array(box.velocity)
+
+        recent_vel.append(vx)
+        num_non_zero_vel += vx > 1.0
+        if len(recent_vel) > 10:
+            num_non_zero_vel -= recent_vel[0] > 1.0
+            recent_vel = recent_vel[1:]
+
+
+def optimize_track(track, config=None):
+    """Optimize one track; returns a new '<id>_opt' Track with its trajectory."""
+    if config is None:
+        config = load_config()
+
+    # states with initial conditions, and a separate copy of the measurements
+    # to prevent them being modified by the solver
+    states = []
+    states_measurements = []
+    for t, T_i_b, velocity in _disambiguated_states(track):
+        T_b_i = Transformation(T_ba=get_inverse_tf(T_i_b))
+        w_ib_inb_state = -velocity
+        states.append((t, T_b_i, w_ib_inb_state))
+        T_b_i_meas = Transformation(T_ba=get_inverse_tf(T_i_b))
+        w_bi_inb_meas = velocity[:2]
+        states_measurements.append((t, T_b_i_meas, w_bi_inb_meas))
+
+    # wrap states with corresponding steam state variables (no copy!)
+    state_vars = [
+        (t, SE3StateVar(T_b_i), VSpaceStateVar(w_ib_inb)) for t, T_b_i, w_ib_inb in states
+    ]
+
+    # construct a trajectory
+    qcd = np.array(config["qcd"])  # process noise for constant velocity model
+    traj = TrajectoryInterface(qcd=qcd)
+    for t, T_b_i, w_ib_inb in state_vars:
+        traj.add_knot(time=Time(secs=t), T_k0=T_b_i, w_0k_ink=w_ib_inb)
+
+    # measurements -> cost terms
+    vel_noise_model = StaticNoiseModel(np.diag(np.array(config["vel_noise"])))
+    pose_noise_model = StaticNoiseModel(np.diag(np.array(config["pose_noise"])))
+    loss_func = CauchyLossFunc(config["cauchy_k"])  # robust loss to reduce outlier influence
+    cost_terms = []
+    for t, T_b_i_meas, w_bi_inb_meas in states_measurements:
+        # Add velocity cost
+        intp_vel = traj.get_velocity_interpolator(Time(secs=t))
+        D = np.array([[1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0]])
+        error_func = vspaceev.add(VSpaceStateVar(w_bi_inb_meas, locked=True), vspaceev.mmult(intp_vel, D))
+        cost_terms.append(WeightedLeastSquareCostTerm(error_func, vel_noise_model, loss_func))
+
+        # Add pose cost term
+        intp_pose = traj.get_pose_interpolator(Time(secs=t))
+        error_func = se3_error(intp_pose, T_b_i_meas)
+        cost_terms.append(WeightedLeastSquareCostTerm(error_func, pose_noise_model, loss_func))
+
+    opt_prob = OptimizationProblem()
+    opt_prob.add_state_var(*[v for state_var in state_vars for v in state_var[1:]])
+    opt_prob.add_cost_term(*traj.get_prior_cost_terms())
+    opt_prob.add_cost_term(*cost_terms)
+
+    solver_cfg = config["solver"]
+    solver = SOLVERS[solver_cfg["type"]](
+        opt_prob,
+        verbose=solver_cfg["verbose"],
+        max_iterations=solver_cfg["max_iterations"],
+    )
+    solver.optimize()
+
+    # Build the optimized track from the solved states
+    mean_lwh = track.mean_lwh()
+    opt_track = Track(track_id=f"{track.track_id}_opt", trajectory=traj)
+    for t, T_b_i, w_ib_inb in states:
+        T_i_b = get_inverse_tf(T_b_i.matrix())
+        w_bi_inb = -w_ib_inb
+        opt_track.add_box(Box(
+            timestamp=t,
+            pose=T_i_b,
+            velocity=np.array([w_bi_inb[0, 0], w_bi_inb[1, 0], 0.0, 0.0, 0.0, 0.0]),
+            lwh=mean_lwh,
+            score=1.0,
+        ))
+    return opt_track
+
+
+def merge_all_tracks(track_set):
+    """WIP stub: merge fragmented tracks in a TrackSet."""
+    merged = TrackSet()
+    for track in track_set.tracks.values():
+        merged.add_track(merge_track(track, track_set))
+        break
+    return merged
+
+
+def merge_track(track_to_merge, track_set):
+    """WIP stub: merge one track with candidates from the rest of the set."""
+    for track in track_set.tracks.values():
+        if track is track_to_merge:
+            continue
+    return track_to_merge

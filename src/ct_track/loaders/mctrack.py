@@ -1,0 +1,123 @@
+"""Loader for tracked bounding-box CSVs (e.g. final_ps_dict_mctrack.csv) on Boreas."""
+import csv
+import warnings
+from pathlib import Path
+
+import numpy as np
+from pyboreas.utils.odometry import read_traj_file_gt
+from pyboreas.utils.utils import get_inverse_tf
+from pylgmath import so3op
+
+from ..data_types import Box
+from .base import BoxLoader
+
+EXPECTED_COLUMNS = [
+    "frame", "track_id", "x", "y", "z",
+    "l", "w", "h", "yaw", "cls", "score", "vx", "vy",
+]
+
+# Rotation by pi about the box z-axis, used to flip a heading that points
+# opposite to the measured direction of travel.
+_ROT_Z_PI = np.diag([-1.0, -1.0, 1.0, 1.0])
+
+# Body velocities below this magnitude [m/s] are treated as zero.
+_MIN_SPEED = 0.2
+# Forward speeds above this magnitude [m/s] are trusted to disambiguate heading.
+_HEADING_SPEED = 0.5
+
+
+class MCTrackLoader(BoxLoader):
+    """Parses an MCTrack detection CSV and transforms boxes into the
+    world (ENU) frame using the sequence's lidar poses.
+
+    csv_path: detection CSV with EXPECTED_COLUMNS.
+    lidar_poses_path: applanix lidar_poses.csv of the same sequence.
+    track_ids: optional collection of track ids to keep (default: all).
+    """
+
+    def __init__(self, csv_path, lidar_poses_path, track_ids=None):
+        csv_path = Path(csv_path)
+        if not csv_path.is_file():
+            raise FileNotFoundError(f"No such CSV file: {csv_path}")
+        with open(csv_path, newline="") as f:
+            header = next(csv.reader(f), None)
+        if header != EXPECTED_COLUMNS:
+            raise ValueError(
+                f"Unexpected CSV format in {csv_path}: "
+                f"expected columns {EXPECTED_COLUMNS}, got {header}"
+            )
+        lidar_poses_path = Path(lidar_poses_path)
+        if not lidar_poses_path.is_file():
+            raise FileNotFoundError(f"No such lidar poses file: {lidar_poses_path}")
+        self.csv_path = csv_path
+        self.lidar_poses_path = lidar_poses_path
+        self.track_ids = None if track_ids is None else {str(t) for t in track_ids}
+
+    def iter_boxes(self):
+        lid_poses, times = read_traj_file_gt(str(self.lidar_poses_path), T_ab=np.eye(4), dim=3)
+        T_i_l_by_time = {t: get_inverse_tf(T) for t, T in zip(times, lid_poses)}
+        with open(self.csv_path, newline="") as f:
+            for line_num, row in enumerate(csv.DictReader(f), start=2):
+                if any(value is None or value == "" for value in row.values()):
+                    warnings.warn(f"{self.csv_path}:{line_num}: skipping incomplete row")
+                    continue
+                if int(row["cls"]) == -1:
+                    continue
+                track_id = str(int(row["track_id"]))
+                if self.track_ids is not None and track_id not in self.track_ids:
+                    continue
+                timestamp_us = int(row["frame"])
+                yield track_id, self._make_box(row, timestamp_us, T_i_l_by_time[timestamp_us])
+
+    def write_boxes(self, path, pairs, lwh_by_track):
+        """Write (track_id, Box) pairs as an MCTrack CSV in the lidar frame.
+
+        Inverts the load-time transforms. The cls column is not stored in Box,
+        so it is written as a constant 1.
+        """
+        lid_poses, times = read_traj_file_gt(str(self.lidar_poses_path), T_ab=np.eye(4), dim=3)
+        T_l_i_by_time = dict(zip(times, lid_poses))
+        with open(path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(EXPECTED_COLUMNS)
+            for track_id, box in pairs:
+                timestamp_us = round(box.timestamp * 1e6)
+                T_l_b = T_l_i_by_time[timestamp_us] @ box.pose
+                # Flip yaw back to the CSV's yaw_l_b convention
+                yaw = -float(so3op.rot2vec(T_l_b[:3, :3])[2, 0])
+                # Rotate velocity from the body frame back into the lidar frame
+                v_lidar = T_l_b[:2, :2] @ box.velocity[:2, 0]
+                l, w, h = lwh_by_track[track_id]
+                writer.writerow([
+                    timestamp_us, track_id,
+                    float(T_l_b[0, 3]), float(T_l_b[1, 3]), float(T_l_b[2, 3]),
+                    l, w, h,
+                    yaw, 1, box.score,
+                    float(v_lidar[0]), float(v_lidar[1]),
+                ])
+
+    def _make_box(self, row, timestamp_us, T_i_l):
+        """Build a world-frame Box from one CSV row and the lidar pose at its time."""
+        # Flip yaw so that it is yaw_b_l (instead of yaw_l_b) to match lgmath convention
+        yaw = -float(row["yaw"])
+        T_l_b = np.eye(4)
+        T_l_b[:3, :3] = so3op.vec2rot(np.array([0, 0, yaw]).reshape(3, 1))
+        T_l_b[:3, 3] = [float(row["x"]), float(row["y"]), float(row["z"])]
+        T_i_b = T_i_l @ T_l_b
+
+        # Rotate velocity into the body frame
+        v_bi_inb = T_l_b[:2, :2].transpose() @ np.array([float(row["vx"]), float(row["vy"])])
+        if np.linalg.norm(v_bi_inb) < _MIN_SPEED:
+            v_bi_inb *= 0
+        # If we have a velocity and its negative, flip the heading instead
+        if np.abs(v_bi_inb[0]) > _HEADING_SPEED and v_bi_inb[0] < 0.0:
+            T_i_b = T_i_b @ _ROT_Z_PI
+            v_bi_inb *= -1
+
+        return Box(
+            timestamp=timestamp_us * 1e-6,
+            pose=T_i_b,
+            velocity=np.array([v_bi_inb[0], v_bi_inb[1], 0.0, 0.0, 0.0, 0.0]),
+            lwh=(float(row["l"]), float(row["w"]), float(row["h"])),
+            score=float(row["score"]),
+        )
