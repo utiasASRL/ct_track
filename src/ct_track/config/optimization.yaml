@@ -12,5 +12,5 @@ cauchy_k: 0.2
 
 solver:
   type: lev_marq  # one of: gauss_newton, dogleg, lev_marq
-  max_iterations: 8
+  max_iterations: 20
   verbose: true
