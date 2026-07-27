@@ -2,7 +2,6 @@
 from types import MappingProxyType
 from typing import Mapping, Optional
 
-from pyboreas.utils.utils import get_inverse_tf
 from pysteam.trajectory import Interface as TrajectoryInterface, Time
 
 from .box import Box
@@ -103,7 +102,7 @@ class Track:
 
         return Box(
             timestamp=timestamp,
-            pose=get_inverse_tf(T_b_i.matrix()),
+            pose=T_b_i.inverse().matrix(),
             velocity=-w_ib_inb,
             lwh=self.mean_lwh(),
             score=1.0,

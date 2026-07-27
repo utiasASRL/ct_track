@@ -3,7 +3,6 @@ import os
 
 import numpy as np
 import yaml
-from pyboreas.utils.utils import get_inverse_tf
 from pylgmath import Transformation, se3op
 from pysteam.evaluable import vspace as vspaceev
 from pysteam.evaluable.se3 import SE3StateVar, se3_error
@@ -107,10 +106,10 @@ def optimize_track(track, config=None):
     states = []
     states_measurements = []
     for t, T_i_b, velocity in _disambiguated_states(track):
-        T_b_i = Transformation(T_ba=get_inverse_tf(T_i_b))
+        T_b_i = Transformation(T_ba=T_i_b).inverse()
         w_ib_inb_state = -velocity
         states.append((t, T_b_i, w_ib_inb_state))
-        T_b_i_meas = Transformation(T_ba=get_inverse_tf(T_i_b))
+        T_b_i_meas = Transformation(T_ba=T_i_b).inverse()
         w_bi_inb_meas = velocity[:2]
         states_measurements.append((t, T_b_i_meas, w_bi_inb_meas))
 
@@ -159,7 +158,7 @@ def optimize_track(track, config=None):
     mean_lwh = track.mean_lwh()
     opt_track = Track(track_id=f"{track.track_id}_opt", trajectory=traj)
     for t, T_b_i, w_ib_inb in states:
-        T_i_b = get_inverse_tf(T_b_i.matrix())
+        T_i_b = T_b_i.inverse().matrix()
         w_bi_inb = -w_ib_inb
         opt_track.add_box(Box(
             timestamp=t,

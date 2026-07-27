@@ -7,8 +7,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 from pyboreas.utils.odometry import read_traj_file_gt
-from pyboreas.utils.utils import get_inverse_tf
-from pylgmath import so3op, se3op
+from pylgmath import Transformation, so3op, se3op
 
 from ..data_types import Box
 from .base import BoxLoader
@@ -64,7 +63,9 @@ class MCTrackLoader(BoxLoader):
 
     def iter_boxes(self):
         lid_poses, times = read_traj_file_gt(str(self.lidar_poses_path), T_ab=np.eye(4), dim=3)
-        T_i_l_by_time = {t: get_inverse_tf(T) for t, T in zip(times, lid_poses)}
+        T_i_l_by_time = {
+            t: Transformation(T_ba=T).inverse().matrix() for t, T in zip(times, lid_poses)
+        }
         with open(self.csv_path, newline="") as f:
             for line_num, row in enumerate(csv.DictReader(f), start=2):
                 if any(value is None or value == "" for value in row.values()):
