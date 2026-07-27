@@ -1,16 +1,16 @@
 # Optimization parameters for continuous-time trajectory smoothing
 
 # Process noise for the constant velocity motion prior (x, y, z, roll, pitch, yaw)
-qcd: [1.0, 0.1, 0.1, 0.1, 0.1, 0.1]
+qcd: [2.0, 0.1, 0.1, 0.1, 0.1, 0.1]
 
 # Measurement noise (diagonal covariance)
 vel_noise: [2.0, 0.5]                      # vx, vy
 pose_noise: [0.5, 0.5, 1.0, 1.0, 1.0, 0.5] # x, y, z, roll, pitch, yaw
 
 # Robust loss to reduce outlier influence
-cauchy_k: 0.2
+cauchy_k: 0.5
 
 solver:
   type: lev_marq  # one of: gauss_newton, dogleg, lev_marq
-  max_iterations: 20
+  max_iterations: 14
   verbose: true
