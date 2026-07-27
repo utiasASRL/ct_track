@@ -43,6 +43,7 @@ class MCTrackLoader(BoxLoader):
     """
 
     def __init__(self, csv_path, lidar_poses_path, track_ids=None, config=None):
+        print(f"Loading MCTrack CSV {csv_path} with config {config}")
         self.config = load_config() if config is None else config
         csv_path = Path(csv_path)
         if not csv_path.is_file():
@@ -94,15 +95,17 @@ class MCTrackLoader(BoxLoader):
                 # Flip yaw back to the CSV's yaw_l_b convention
                 yaw = -float(so3op.rot2vec(T_l_b[:3, :3])[2, 0])
                 # Rotate velocity from the body frame back into the lidar frame
+                # Not doing full Ad because the huge world-frame r yields a large
+                # spurious linear velocity if the box is far from the lidar
                 w_bi_inb = box.velocity
-                w_li_inl = se3op.tranAd(T_l_b) @ w_bi_inb
+                v_li_inl = T_l_b[:3, :3] @ w_bi_inb[:3]
                 l, w, h = lwh_by_track[track_id]
                 writer.writerow([
                     timestamp_us, track_id,
                     float(T_l_b[0, 3]), float(T_l_b[1, 3]), float(T_l_b[2, 3]),
                     l, w, h,
                     yaw, 1, box.score,
-                    float(w_li_inl[0]), float(w_li_inl[1]),
+                    float(v_li_inl[0]), float(v_li_inl[1]),
                 ])
 
     def _make_box(self, row, timestamp_us, T_i_l):
