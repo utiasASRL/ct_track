@@ -75,7 +75,6 @@ class MCTrackLoader(BoxLoader):
                 if self.track_ids is not None and track_id not in self.track_ids:
                     continue
                 timestamp_us = int(row["frame"])
-                print(float(row["score"]))
                 yield track_id, self._make_box(row, timestamp_us, T_i_l_by_time[timestamp_us])
 
     def write_boxes(self, path, pairs, lwh_by_track):
