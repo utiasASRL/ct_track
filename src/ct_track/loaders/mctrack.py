@@ -1,9 +1,11 @@
 """Loader for tracked bounding-box CSVs (e.g. final_ps_dict_mctrack.csv) on Boreas."""
 import csv
+import os
 import warnings
 from pathlib import Path
 
 import numpy as np
+import yaml
 from pyboreas.utils.odometry import read_traj_file_gt
 from pyboreas.utils.utils import get_inverse_tf
 from pylgmath import so3op, se3op
@@ -16,14 +18,18 @@ EXPECTED_COLUMNS = [
     "l", "w", "h", "yaw", "cls", "score", "vx", "vy",
 ]
 
+DEFAULT_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__), "..", "config", "mctrack.yaml"
+)
+
 # Rotation by pi about the box z-axis, used to flip a heading that points
 # opposite to the measured direction of travel.
 _ROT_Z_PI = np.diag([-1.0, -1.0, 1.0, 1.0])
 
-# Body velocities below this magnitude [m/s] are treated as zero.
-_MIN_SPEED = 0.2
-# Forward speeds above this magnitude [m/s] are trusted to disambiguate heading.
-_HEADING_SPEED = 0.5
+
+def load_config(path=DEFAULT_CONFIG_PATH):
+    with open(path) as f:
+        return yaml.safe_load(f)
 
 
 class MCTrackLoader(BoxLoader):
@@ -33,9 +39,11 @@ class MCTrackLoader(BoxLoader):
     csv_path: detection CSV with EXPECTED_COLUMNS.
     lidar_poses_path: applanix lidar_poses.csv of the same sequence.
     track_ids: optional collection of track ids to keep (default: all).
+    config: parameter dict as loaded by load_config() (default: DEFAULT_CONFIG_PATH).
     """
 
-    def __init__(self, csv_path, lidar_poses_path, track_ids=None):
+    def __init__(self, csv_path, lidar_poses_path, track_ids=None, config=None):
+        self.config = load_config() if config is None else config
         csv_path = Path(csv_path)
         if not csv_path.is_file():
             raise FileNotFoundError(f"No such CSV file: {csv_path}")
@@ -61,12 +69,13 @@ class MCTrackLoader(BoxLoader):
                 if any(value is None or value == "" for value in row.values()):
                     warnings.warn(f"{self.csv_path}:{line_num}: skipping incomplete row")
                     continue
-                if int(row["cls"]) == -1:
+                if float(row["score"]) < self.config["min_score"]:
                     continue
                 track_id = str(int(row["track_id"]))
                 if self.track_ids is not None and track_id not in self.track_ids:
                     continue
                 timestamp_us = int(row["frame"])
+                print(float(row["score"]))
                 yield track_id, self._make_box(row, timestamp_us, T_i_l_by_time[timestamp_us])
 
     def write_boxes(self, path, pairs, lwh_by_track):
@@ -108,10 +117,10 @@ class MCTrackLoader(BoxLoader):
 
         # Rotate velocity into the body frame
         v_bi_inb = T_l_b[:2, :2].transpose() @ np.array([float(row["vx"]), float(row["vy"])])
-        if np.linalg.norm(v_bi_inb) < _MIN_SPEED:
+        if np.linalg.norm(v_bi_inb) < self.config["min_speed"]:
             v_bi_inb *= 0
         # If we have a velocity and its negative, flip the heading instead
-        if np.abs(v_bi_inb[0]) > _HEADING_SPEED and v_bi_inb[0] < 0.0:
+        if np.abs(v_bi_inb[0]) > self.config["heading_speed"] and v_bi_inb[0] < 0.0:
             T_i_b = T_i_b @ _ROT_Z_PI
             v_bi_inb *= -1
 
