@@ -15,7 +15,11 @@ from pysteam.problem import (
     CauchyLossFunc,
     WeightedLeastSquareCostTerm,
 )
-from pysteam.solver import GaussNewtonSolver, DoglegGaussNewtonSolver, LevMarqGaussNewtonSolver
+from pysteam.solver import (
+    GaussNewtonSolver,
+    DoglegGaussNewtonSolver,
+    LevMarqGaussNewtonSolver,
+)
 from pysteam.trajectory import Time
 from pysteam.trajectory.const_vel import Interface as TrajectoryInterface
 
@@ -56,34 +60,41 @@ def _wrap(angle):
 
 def _disambiguated_states(track):
     """Yield (timestamp, T_i_b, velocity) per box, with +/- pi heading
-    ambiguity resolved against the previous yaw while velocity measurements
-    are too small to be trusted."""
-    prev_yaw = None
-    recent_vel = []
-    num_non_zero_vel = 0
-    for box in sorted(track.boxes.values(), key=lambda b: b.timestamp):
-        pose = np.array(box.pose)
-        vx = float(box.velocity[0, 0])
-        yaw = float(se3op.tran2vec(pose)[5, 0])
-        if prev_yaw is not None and num_non_zero_vel < 3:
-            # Check +/- pi to resolve direction ambiguity; choose the yaw
-            # closest to the previous one
-            yaw_plus = _wrap(yaw + np.pi)
-            yaw_minus = _wrap(yaw - np.pi)
-            if abs(yaw_plus - prev_yaw) < abs(yaw - prev_yaw):
-                pose = pose @ _ROT_Z_PI
-                yaw = yaw_plus
-            elif abs(yaw_minus - prev_yaw) < abs(yaw - prev_yaw):
-                pose = pose @ _ROT_Z_PI
-                yaw = yaw_minus
-        prev_yaw = yaw
-        yield box.timestamp, pose, np.array(box.velocity)
+    ambiguity resolved with a single reference direction per track.
 
-        recent_vel.append(vx)
-        num_non_zero_vel += vx > 1.0
-        if len(recent_vel) > 10:
-            num_non_zero_vel -= recent_vel[0] > 1.0
-            recent_vel = recent_vel[1:]
+    A box's yaw is only known up to +/- pi (a rectangular box fit is
+    symmetric under a pi rotation about its own z-axis) -- a per-frame
+    fitting artifact, not something the tracked object actually does: a
+    rigid body's true heading can't discontinuously flip by pi between
+    frames. So the ambiguity is resolved with one fixed reference direction
+    for the whole track (no per-frame switching): each yaw is folded into
+    its unambiguous "axis" via the doubled-angle trick (2*yaw is the same
+    for yaw and yaw+pi, since 2*(yaw+pi) = 2*yaw + 2*pi), a robust circular
+    estimate of that axis over the track gives the reference, and each
+    frame keeps whichever of its two candidates lands closer to it.
+    """
+    boxes = sorted(track.boxes.values(), key=lambda b: b.timestamp)
+    if not boxes:
+        return
+
+    poses = [np.array(box.pose) for box in boxes]
+    yaws = [float(se3op.tran2vec(pose)[5, 0]) for pose in poses]
+
+    doubled = np.array([2 * yaw for yaw in yaws])
+    reference = 0.5 * np.arctan2(np.median(np.sin(doubled)), np.median(np.cos(doubled)))
+    states = [
+        0 if abs(_wrap(yaw - reference)) <= abs(_wrap(yaw + np.pi - reference)) else 1
+        for yaw in yaws
+    ]
+
+    for box, pose, state in zip(boxes, poses, states):
+        velocity = np.array(box.velocity)
+        if state == 1:
+            pose = pose @ _ROT_Z_PI
+            # Flipping the heading by pi flips the body x/y axes, so the
+            # body-frame velocity must flip sign to stay consistent with pose.
+            velocity = -velocity
+        yield box.timestamp, pose, velocity
 
 
 def optimize_track(track, config=None):
