@@ -119,12 +119,14 @@ class MCTrackLoader(BoxLoader):
 
         # Rotate velocity into the body frame
         v_bi_inb = T_l_b[:2, :2].transpose() @ np.array([float(row["vx"]), float(row["vy"])])
+
+        # Zero out small velocities to help optimize
         if np.linalg.norm(v_bi_inb) < self.config["min_speed"]:
-            v_bi_inb *= 0
-        # If we have a velocity and its negative, flip the heading instead
-        if np.abs(v_bi_inb[0]) > self.config["heading_speed"] and v_bi_inb[0] < 0.0:
-            T_i_b = T_i_b @ _ROT_Z_PI
-            v_bi_inb *= -1
+            v_bi_inb *= 0.0
+
+        # Zero out side velocities since they are not possible
+        if abs(v_bi_inb[1]) > self.config["max_side_speed"]:
+            v_bi_inb[1] = 0.0
 
         return Box(
             timestamp=timestamp_us * 1e-6,
