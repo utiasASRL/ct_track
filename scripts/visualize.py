@@ -23,6 +23,8 @@ from pyboreas.utils.odometry import read_traj_file_gt
 from ct_track import MCTrackLoader
 from ct_track.ct_trajectory import optimize_all_tracks
 
+import matplotlib
+
 
 def box_corners_bev(box):
     """Return the 4 BEV (x, y) corners of an oriented box, closed for plotting."""
@@ -125,10 +127,8 @@ def main():
                         help="Save the plot to this file instead of showing it; "
                              "relative paths go into the config's output_dir")
     args = parser.parse_args()
+    matplotlib.use("Agg" if args.save else "TkAgg")
     config = load_script_config(args.config)
-
-    import matplotlib
-    matplotlib.use("Agg" if args.save else "QtAgg")
 
     save = None
     if args.save is not None:
