@@ -2,7 +2,8 @@
 from types import MappingProxyType
 from typing import Mapping, Optional
 
-from pysteam.trajectory import Interface as TrajectoryInterface
+from pyboreas.utils.utils import get_inverse_tf
+from pysteam.trajectory import Interface as TrajectoryInterface, Time
 
 from .box import Box
 
@@ -86,6 +87,27 @@ class Track:
             for i, v in enumerate(box.lwh):
                 sums[i] += v
         return tuple(s / n for s in sums)
+
+    def sample(self, timestamp: float) -> Box:
+        """Sample the trajectory at an arbitrary timestamp, returning a Box.
+
+        The returned box uses this track's mean (l, w, h) and a score of 1.0,
+        since a sampled pose/velocity has no associated detection confidence.
+        """
+        if self._trajectory is None:
+            raise ValueError(f"track {self._track_id} has no trajectory to sample")
+
+        time = Time(secs=timestamp)
+        T_b_i = self._trajectory.get_pose_interpolator(time).evaluate()
+        w_ib_inb = self._trajectory.get_velocity_interpolator(time).evaluate()
+
+        return Box(
+            timestamp=timestamp,
+            pose=get_inverse_tf(T_b_i.matrix()),
+            velocity=-w_ib_inb,
+            lwh=self.mean_lwh(),
+            score=1.0,
+        )
 
     def __len__(self):
         return len(self._boxes)
