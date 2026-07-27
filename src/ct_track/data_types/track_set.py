@@ -1,6 +1,10 @@
 """TrackSet data class: all tracks from one input sequence."""
+import warnings
+from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
+
+import numpy as np
 
 from .box import Box
 from .track import Track
@@ -66,6 +70,57 @@ class TrackSet:
     def timestamps(self) -> list:
         """Return all timestamps with at least one box, sorted ascending."""
         return sorted({t for track in self._tracks.values() for t in track.boxes})
+
+    def save(self, path) -> Path:
+        """Save all tracks and boxes losslessly to a compressed .npz file.
+
+        This is the native TrackSet snapshot format; use a BoxLoader's save()
+        to export in a dataset's own format instead. Track trajectories are
+        not persisted (re-optimize after loading to rebuild them). Returns the
+        actual path written (a .npz suffix is appended if missing).
+        """
+        path = Path(path)
+        if path.suffix != ".npz":
+            path = path.with_name(path.name + ".npz")
+        if any(track.trajectory is not None for track in self._tracks.values()):
+            warnings.warn("TrackSet.save does not persist trajectories; they are dropped")
+        track_ids, timestamps, poses, velocities, lwhs, scores = [], [], [], [], [], []
+        for track_id, track in self._tracks.items():
+            for box in track.boxes.values():
+                track_ids.append(track_id)
+                timestamps.append(box.timestamp)
+                poses.append(box.pose)
+                velocities.append(box.velocity[:, 0])
+                lwhs.append(box.lwh)
+                scores.append(box.score)
+        np.savez_compressed(
+            path,
+            all_track_ids=np.array(list(self._tracks), dtype=str),
+            box_track_id=np.array(track_ids, dtype=str),
+            timestamp=np.array(timestamps, dtype=float),
+            pose=np.array(poses, dtype=float).reshape(-1, 4, 4),
+            velocity=np.array(velocities, dtype=float).reshape(-1, 6),
+            lwh=np.array(lwhs, dtype=float).reshape(-1, 3),
+            score=np.array(scores, dtype=float),
+        )
+        return path
+
+    @classmethod
+    def load(cls, path) -> "TrackSet":
+        """Load a TrackSet previously written by save()."""
+        with np.load(Path(path)) as data:
+            track_set = cls()
+            for track_id in data["all_track_ids"]:
+                track_set.add_track(Track(track_id=str(track_id)))
+            for i, track_id in enumerate(data["box_track_id"]):
+                track_set.add_box(str(track_id), Box(
+                    timestamp=float(data["timestamp"][i]),
+                    pose=data["pose"][i],
+                    velocity=data["velocity"][i],
+                    lwh=tuple(data["lwh"][i]),
+                    score=float(data["score"][i]),
+                ))
+        return track_set
 
     def __len__(self):
         return len(self._tracks)

@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from pyboreas.utils.odometry import read_traj_file_gt
 from pyboreas.utils.utils import get_inverse_tf
-from pylgmath import so3op
+from pylgmath import so3op, se3op
 
 from ..data_types import Box
 from .base import BoxLoader
@@ -86,14 +86,15 @@ class MCTrackLoader(BoxLoader):
                 # Flip yaw back to the CSV's yaw_l_b convention
                 yaw = -float(so3op.rot2vec(T_l_b[:3, :3])[2, 0])
                 # Rotate velocity from the body frame back into the lidar frame
-                v_lidar = T_l_b[:2, :2] @ box.velocity[:2, 0]
+                w_bi_inb = box.velocity
+                w_li_inl = se3op.tranAd(T_l_b) @ w_bi_inb
                 l, w, h = lwh_by_track[track_id]
                 writer.writerow([
                     timestamp_us, track_id,
                     float(T_l_b[0, 3]), float(T_l_b[1, 3]), float(T_l_b[2, 3]),
                     l, w, h,
                     yaw, 1, box.score,
-                    float(v_lidar[0]), float(v_lidar[1]),
+                    float(w_li_inl[0]), float(w_li_inl[1]),
                 ])
 
     def _make_box(self, row, timestamp_us, T_i_l):

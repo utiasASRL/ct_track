@@ -1,13 +1,20 @@
 """Visualize the full BEV history of tracked bounding boxes from a CSV.
 
+Data paths (detections CSV, lidar poses, output directory) come from a
+config file, scripts/config.yaml by default.
+
 Usage:
     # All tracks (no optimization)
-    python scripts/visualize.py <detections.csv> <lidar_poses.csv>
+    python scripts/visualize.py
     # Selected tracks, each plotted alongside its optimized copy
-    python scripts/visualize.py <detections.csv> <lidar_poses.csv> --tracks 4001 4041
+    python scripts/visualize.py --tracks 4001 4041
+    # Save into the config's output_dir instead of showing a window
+    python scripts/visualize.py --tracks 4001 --save tracks.png
 """
 import argparse
 from pathlib import Path
+
+from script_config import load_script_config
 
 import numpy as np
 from pylgmath import se3op
@@ -109,27 +116,34 @@ def plot_tracks(track_set, lidar_poses_path, save=None, crop_lidar_to_tracks=Fal
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("csv", type=Path, help="Path to the tracked bounding-box CSV")
-    parser.add_argument("lidar_poses", type=Path,
-                        help="Path to the sequence's applanix lidar_poses.csv")
+    parser.add_argument("--config", type=Path, default=None,
+                        help="Script config yaml (default: scripts/config.yaml)")
     parser.add_argument("--tracks", nargs="+", default=None,
                         help="Track ids to load and optimize "
                              "(default: load all tracks, without optimization)")
     parser.add_argument("--save", type=Path, default=None,
-                        help="Save the plot to this file instead of showing it")
+                        help="Save the plot to this file instead of showing it; "
+                             "relative paths go into the config's output_dir")
     args = parser.parse_args()
+    config = load_script_config(args.config)
 
     import matplotlib
     matplotlib.use("Agg" if args.save else "QtAgg")
 
-    loader = MCTrackLoader(args.csv, args.lidar_poses, track_ids=args.tracks)
+    save = None
+    if args.save is not None:
+        save = args.save if args.save.is_absolute() else config["output_dir"] / args.save
+        save.parent.mkdir(parents=True, exist_ok=True)
+
+    loader = MCTrackLoader(config["detections_csv"], config["lidar_poses"],
+                           track_ids=args.tracks)
     track_set = loader.load()
     if args.tracks is None:
         print(f"No --tracks given: loaded all {len(track_set)} tracks; "
               "skipping optimization since it would take a very long time.")
     else:
         track_set = optimize_all_tracks(track_set)
-    plot_tracks(track_set, args.lidar_poses, save=args.save,
+    plot_tracks(track_set, config["lidar_poses"], save=save,
                 crop_lidar_to_tracks=args.tracks is not None)
 
 

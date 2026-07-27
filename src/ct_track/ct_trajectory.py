@@ -153,7 +153,7 @@ def optimize_track(track, config=None):
         opt_track.add_box(Box(
             timestamp=t,
             pose=T_i_b,
-            velocity=np.array([w_bi_inb[0, 0], w_bi_inb[1, 0], 0.0, 0.0, 0.0, 0.0]),
+            velocity=w_bi_inb,
             lwh=mean_lwh,
             score=1.0,
         ))
