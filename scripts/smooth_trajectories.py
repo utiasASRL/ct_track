@@ -2,7 +2,23 @@
 
 Reads data paths from the script config (scripts/config.yaml by default),
 optimizes a continuous-time trajectory for every loaded track, and writes the
-smoothed boxes to <output_dir>/SMOOTHED_<detections_csv name>.
+results to <output_dir>/<detections_csv stem>/, containing:
+    config.yaml               - the script config used for this run
+    optimization_config.yaml  - the ct_track optimization config used for this run
+    <detections_csv name>     - a copy of the original detections CSV
+    SMOOTHED_<detections_csv name> - the smoothed boxes (MCTrack CSV)
+    smoothed_track_set.npz    - the smoothed TrackSet (native snapshot)
+    tracks/<track_id>.npz     - per-track checkpoint, written as each track
+                                 finishes so the run can be interrupted and
+                                 resumed (a <track_id>.failed marker means
+                                 that track's checkpoint holds its original,
+                                 un-smoothed boxes)
+
+Interrupted runs resume automatically: rerun with the same config and any
+track already checkpointed in tracks/ is loaded instead of re-optimized. If
+either config file differs from the one saved on the previous run, you are
+prompted to either continue (existing checkpoints are kept, only tracks not
+yet checkpointed use the new config) or restart smoothing from scratch.
 
 Usage:
     python scripts/smooth_trajectories.py
@@ -11,26 +27,93 @@ Usage:
 """
 import argparse
 import os
+
+# Cap BLAS threading to 1 per process before numpy (imported by ct_track
+# below) picks up its thread pool. Without this, each worker process spawns
+# its own OpenBLAS thread per core, so max_threads worker processes end up
+# oversubscribing every core instead of just max_threads of them.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
+import multiprocessing
+import shutil
+import sys
 import warnings
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-from script_config import load_script_config
+import yaml
+
+from script_config import DEFAULT_CONFIG_PATH, load_script_config
 
 from ct_track import MCTrackLoader, TrackSet
+from ct_track.ct_trajectory import DEFAULT_CONFIG_PATH as OPT_DEFAULT_CONFIG_PATH
 from ct_track.ct_trajectory import load_config, optimize_track
 
 
-def _smooth_track(track, opt_config):
-    """Worker: optimize one track, returned under its original id.
+def _smooth_track(args):
+    """Worker: optimize one track, returned as (track_id, track, error).
 
-    The pysteam trajectory is dropped because it cannot be pickled back to
-    the parent process; only the smoothed boxes are needed for saving.
+    Exceptions are caught and returned rather than raised so a failure
+    doesn't need to be matched back to its track via a futures dict. The
+    pysteam trajectory is dropped because it cannot be pickled back to the
+    parent process; only the smoothed boxes are needed for saving.
     """
-    opt_track = optimize_track(track, opt_config)
+    track, opt_config = args
+    try:
+        opt_track = optimize_track(track, opt_config)
+    except Exception as e:
+        return track.track_id, track, str(e)
     opt_track.track_id = track.track_id
     opt_track.trajectory = None
-    return opt_track
+    return track.track_id, opt_track, None
+
+
+def _checkpoint_path(tracks_dir, track_id):
+    return tracks_dir / f"{track_id}.npz"
+
+
+def _save_checkpoint(tracks_dir, track, failed):
+    """Persist one track's boxes as its own TrackSet snapshot."""
+    single = TrackSet()
+    single.add_track(track)
+    single.save(tracks_dir / track.track_id)
+    failed_marker = tracks_dir / f"{track.track_id}.failed"
+    if failed:
+        failed_marker.touch()
+    elif failed_marker.exists():
+        failed_marker.unlink()
+
+
+def _load_checkpoint(tracks_dir, track_id):
+    single = TrackSet.load(_checkpoint_path(tracks_dir, track_id))
+    track = single.tracks[track_id]
+    failed = (tracks_dir / f"{track_id}.failed").exists()
+    return track, failed
+
+
+def _read_yaml_if_exists(path):
+    path = Path(path)
+    if not path.is_file():
+        return None
+    with open(path) as f:
+        return yaml.safe_load(f)
+
+
+def _confirm_resume_with_changed_config(run_dir):
+    """Ask whether to keep existing checkpoints or wipe them and restart.
+
+    Returns True to keep the checkpoints (resume as usual), False to delete
+    tracks_dir and start over. Any non-"continue" answer restarts, so an
+    unattended/non-interactive run fails closed instead of silently mixing
+    checkpoints from two different configs.
+    """
+    print(f"Config differs from the one saved in {run_dir}/config.yaml "
+          f"(or {run_dir}/optimization_config.yaml) on the previous run.")
+    answer = input("Continue using existing checkpoints with the new config, "
+                    "or restart smoothing from scratch? [continue/restart]: ").strip().lower()
+    return answer == "continue"
 
 
 def main():
@@ -41,41 +124,114 @@ def main():
                         help="Track ids to smooth (default: every track)")
     args = parser.parse_args()
     config = load_script_config(args.config)
+    opt_config = load_config()
+    opt_config["solver"]["verbose"] = False  # keep batch output readable
+
+    run_dir = config["output_dir"] / config["detections_csv"].stem
+    tracks_dir = run_dir / "tracks"
+    print(f"Saving results to {run_dir}")
+    has_checkpoints = tracks_dir.is_dir() and any(tracks_dir.glob("*.npz"))
+
+    if has_checkpoints:
+        current_script_config_path = args.config or DEFAULT_CONFIG_PATH
+        prev_script_config = _read_yaml_if_exists(run_dir / "config.yaml")
+        prev_opt_config = _read_yaml_if_exists(run_dir / "optimization_config.yaml")
+        config_changed = (
+            prev_script_config != _read_yaml_if_exists(current_script_config_path)
+            or prev_opt_config != _read_yaml_if_exists(OPT_DEFAULT_CONFIG_PATH)
+        )
+        if config_changed and not _confirm_resume_with_changed_config(run_dir):
+            print(f"Restarting: deleting existing checkpoints in {tracks_dir}")
+            shutil.rmtree(tracks_dir)
+            has_checkpoints = False
+
+    tracks_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(args.config or DEFAULT_CONFIG_PATH, run_dir / "config.yaml")
+    shutil.copy2(OPT_DEFAULT_CONFIG_PATH, run_dir / "optimization_config.yaml")
+    shutil.copy2(config["detections_csv"], run_dir / config["detections_csv"].name)
 
     loader = MCTrackLoader(config["detections_csv"], config["lidar_poses"],
                            track_ids=args.tracks)
     track_set = loader.load()
-    opt_config = load_config()
-    opt_config["solver"]["verbose"] = False  # keep batch output readable
+
+    all_tracks = list(track_set.tracks.values())
+    done_ids = {p.stem for p in tracks_dir.glob("*.npz")} if has_checkpoints else set()
 
     smoothed = TrackSet()
     failed = []
-    tracks = list(track_set.tracks.values())
-    max_workers = config.get("max_threads") or os.cpu_count()
-    print(f"Optimizing {len(tracks)} tracks with {max_workers} worker processes")
-    with ProcessPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_smooth_track, track, opt_config): track for track in tracks}
-        for i, future in enumerate(as_completed(futures), start=1):
-            track = futures[future]
-            try:
-                opt_track = future.result()
-            except Exception as e:
-                warnings.warn(f"track {track.track_id}: optimization failed ({e}); keeping original")
+    to_run = []
+    for track in all_tracks:
+        if track.track_id in done_ids:
+            checkpointed_track, was_failed = _load_checkpoint(tracks_dir, track.track_id)
+            smoothed.add_track(checkpointed_track)
+            if was_failed:
                 failed.append(track.track_id)
-                smoothed.add_track(track)
-                continue
-            smoothed.add_track(opt_track)
-            print(f"[{i}/{len(tracks)}] track {track.track_id} done ({len(track)} boxes)")
+        else:
+            to_run.append(track)
 
-    out_path = config["output_dir"] / f"SMOOTHED_{config['detections_csv'].name}"
-    config["output_dir"].mkdir(parents=True, exist_ok=True)
+    if done_ids:
+        print(f"Resuming from {tracks_dir}: {len(done_ids)}/{len(all_tracks)} tracks already checkpointed")
+
+    max_workers = config.get("max_threads") or os.cpu_count()
+    print(f"Optimizing {len(to_run)} tracks with {max_workers} worker processes")
+    # multiprocessing.Pool rather than ProcessPoolExecutor: its __exit__ always
+    # calls terminate(), which kills worker processes immediately. (An
+    # executor's __exit__ calls shutdown(wait=True), which on Ctrl+C would
+    # block until every already-submitted task across the whole pool finishes.)
+
+    # Interleave largest and smallest tracks (biggest, smallest, 2nd biggest,
+    # 2nd smallest, ...) rather than splitting them across two dedicated
+    # worker pools: a static split leaves the small-tracks pool with nothing
+    # left to do once its (fast) queue drains, wasting those workers for the
+    # rest of the run while the large-tracks pool grinds on alone. A single
+    # shared queue means any free worker just picks up whatever's next, so
+    # workers never go idle - they naturally spill over onto the large
+    # tracks once the small ones run out.
+    by_size = sorted(to_run, key=len, reverse=True)
+    lo, hi = 0, len(by_size) - 1
+    to_run = []
+    take_largest = True
+    while lo <= hi:
+        if take_largest:
+            to_run.append(by_size[lo])
+            lo += 1
+        else:
+            to_run.append(by_size[hi])
+            hi -= 1
+        take_largest = not take_largest
+
+    try:
+        with multiprocessing.Pool(processes=max_workers) as pool:
+            tasks = [(track, opt_config) for track in to_run]
+            for i, (track_id, result_track, error) in enumerate(
+                pool.imap_unordered(_smooth_track, tasks, chunksize=1), start=1
+            ):
+                if error is not None:
+                    warnings.warn(f"track {track_id}: optimization failed ({error}); keeping original")
+                    failed.append(track_id)
+                    smoothed.add_track(result_track)
+                    _save_checkpoint(tracks_dir, result_track, failed=True)
+                    continue
+                smoothed.add_track(result_track)
+                _save_checkpoint(tracks_dir, result_track, failed=False)
+                print(f"[{i}/{len(to_run)}] track {track_id} done ({len(result_track)} boxes)")
+    except KeyboardInterrupt:
+        print(f"\nInterrupted; {len(smoothed)}/{len(all_tracks)} tracks checkpointed so far in "
+              f"{tracks_dir}. Rerun to resume.")
+        raise
+
+    out_path = run_dir / f"SMOOTHED_{config['detections_csv'].name}"
     loader.save(smoothed, out_path)
+    smoothed.save(run_dir / "smoothed_track_set")
     n_boxes = sum(len(track) for track in smoothed.tracks.values())
-    summary = f"Saved {len(smoothed)} tracks ({n_boxes} boxes) to {out_path}"
+    summary = f"Saved {len(smoothed)} tracks ({n_boxes} boxes) to {run_dir}"
     if failed:
         summary += f"; {len(failed)} track(s) failed and kept their original boxes: {failed}"
     print(summary)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
