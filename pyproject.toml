@@ -12,6 +12,8 @@ dependencies = [
     "matplotlib",
     "pandas",
     "pyyaml",
+    "asrl-pysteam @ git+https://github.com/utiasASRL/pysteam.git",
+    "asrl-pyboreas @ git+https://github.com/utiasASRL/pyboreas.git",
 ]
 
 [project.optional-dependencies]
