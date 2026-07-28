@@ -59,6 +59,28 @@ class TrackSet:
         else:
             track.add_box(box)
 
+    def subset(self, track_ids) -> "TrackSet":
+        """Return a new TrackSet containing only the tracks with the given ids.
+
+        Warns (without raising) for any requested id not present in this set.
+        """
+        track_set = TrackSet()
+        for track_id in track_ids:
+            track = self._tracks.get(track_id)
+            if track is None:
+                warnings.warn(f"track id {track_id!r} not found in track set; skipping")
+            else:
+                track_set.add_track(track)
+        return track_set
+
+    def subset_at_time(self, timestamp: float) -> "TrackSet":
+        """Return a new TrackSet with tracks whose start/end span the given timestamp."""
+        track_set = TrackSet()
+        for track in self._tracks.values():
+            if track.start_timestamp is not None and track.start_timestamp <= timestamp <= track.end_timestamp:
+                track_set.add_track(track)
+        return track_set
+
     def boxes_at(self, timestamp: float) -> dict:
         """Return all boxes present at an exact timestamp, as {track_id: Box}."""
         return {
