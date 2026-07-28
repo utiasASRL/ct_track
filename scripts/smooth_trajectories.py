@@ -178,28 +178,6 @@ def main():
     # calls terminate(), which kills worker processes immediately. (An
     # executor's __exit__ calls shutdown(wait=True), which on Ctrl+C would
     # block until every already-submitted task across the whole pool finishes.)
-
-    # Interleave largest and smallest tracks (biggest, smallest, 2nd biggest,
-    # 2nd smallest, ...) rather than splitting them across two dedicated
-    # worker pools: a static split leaves the small-tracks pool with nothing
-    # left to do once its (fast) queue drains, wasting those workers for the
-    # rest of the run while the large-tracks pool grinds on alone. A single
-    # shared queue means any free worker just picks up whatever's next, so
-    # workers never go idle - they naturally spill over onto the large
-    # tracks once the small ones run out.
-    by_size = sorted(to_run, key=len, reverse=True)
-    lo, hi = 0, len(by_size) - 1
-    to_run = []
-    take_largest = True
-    while lo <= hi:
-        if take_largest:
-            to_run.append(by_size[lo])
-            lo += 1
-        else:
-            to_run.append(by_size[hi])
-            hi -= 1
-        take_largest = not take_largest
-
     try:
         with multiprocessing.Pool(processes=max_workers) as pool:
             tasks = [(track, opt_config) for track in to_run]
