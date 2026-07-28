@@ -111,6 +111,28 @@ python scripts/visualize_smoothed.py <run_dir>
 python scripts/visualize_smoothed.py <run_dir> --tracks 4001 4041
 ```
 
+## Interfacing with the data structs
+
+Once you have a `TrackSet` (e.g. from a loader or `TrackSet.load()`), narrow it down to the tracks
+you care about with `subset`/`subset_at_time`, then query each `Track` for a box at any timestamp
+with `sample`:
+
+```python
+# by track id, warns (doesn't raise) for any id not present
+subset = track_set.subset(["4001", "4041"])
+
+# by timestamp, only tracks whose start/end span the given time
+subset = track_set.subset_at_time(1733330730809936)
+
+for track in subset.tracks.values():
+    box = track.sample(1733330730809936)   # interpolated Box from the fitted trajectory
+    print(track.track_id, box.pose)
+```
+
+`sample` requires the track to already have a fitted `trajectory` (see `ct_trajectory` below); the
+returned `Box` uses the track's mean `(l, w, h)` and a placeholder score of `1.0`, since a sampled
+pose/velocity has no associated detection confidence.
+
 ## Adding a loader
 
 Detections aren't limited to Boreas/MCTrack or to lidar. A loader just needs to subclass
