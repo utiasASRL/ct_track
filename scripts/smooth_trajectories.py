@@ -150,7 +150,7 @@ def main():
     shutil.copy2(OPT_DEFAULT_CONFIG_PATH, run_dir / "optimization_config.yaml")
     shutil.copy2(config["detections_csv"], run_dir / config["detections_csv"].name)
 
-    loader = MCTrackLoader(config["detections_csv"], config["lidar_poses"],
+    loader = MCTrackLoader(config["detections_csv"], config["sensor_poses"],
                            track_ids=args.tracks)
     track_set = loader.load()
 

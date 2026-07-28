@@ -4,7 +4,7 @@ from pathlib import Path
 import yaml
 
 DEFAULT_CONFIG_PATH = Path(__file__).parent / "config.yaml"
-REQUIRED_KEYS = ("detections_csv", "lidar_poses", "output_dir")
+REQUIRED_KEYS = ("detections_csv", "sensor_poses", "output_dir")
 
 
 def load_script_config(path=None):

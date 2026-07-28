@@ -1,6 +1,6 @@
 # Data paths for scripts. Edit to point at your sequence.
 detections_csv: /home/dl/Documents/phd/data/boreas/boreas-2024-12-04-11-45/final_ps_dict_mctrack_lidarframe.csv
-lidar_poses: /home/dl/Documents/phd/data/boreas/boreas-2024-12-04-11-45/applanix/lidar_poses.csv
+sensor_poses: /home/dl/Documents/phd/data/boreas/boreas-2024-12-04-11-45/applanix/lidar_poses.csv
 output_dir: /home/dl/Documents/phd/data/tracking/output
 # Maximum number of parallel worker processes for batch scripts.
 max_threads: 14

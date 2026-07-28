@@ -71,8 +71,8 @@ class BoxLoader(abc.ABC):
     def load_poses(self) -> dict:
         """Load the sensor poses backing this loader's boxes.
 
-        Returns {timestamp: T_i_l}, T_i_l being the 4x4 SE(3) transform from
-        the sensor (e.g. lidar) frame to the world/inertial frame at that
-        timestamp, keyed in the same timestamp units used by iter_boxes/
-        write_boxes.
+        Returns {timestamp: T_i_s}, T_i_s being the 4x4 SE(3) transform from
+        the sensor frame the boxes are given in (whatever that is for this
+        loader) to the world/inertial frame at that timestamp, keyed in the
+        same timestamp units used by iter_boxes/write_boxes.
         """

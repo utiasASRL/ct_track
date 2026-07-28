@@ -1,6 +1,6 @@
 """Visualize the full BEV history of tracked bounding boxes from a CSV.
 
-Data paths (detections CSV, lidar poses, output directory) come from a
+Data paths (detections CSV, sensor poses, output directory) come from a
 config file, scripts/config.yaml by default.
 
 Usage:
@@ -36,12 +36,12 @@ def box_corners_bev(box):
     return corners @ C_i_b_SO2.T + box.pose[:2, 3]
 
 
-def plot_tracks(track_set, poses_by_time, save=None, crop_lidar_to_tracks=False):
+def plot_tracks(track_set, poses_by_time, save=None, crop_sensor_to_tracks=False):
     """Plot the BEV history of every track in a TrackSet.
 
-    poses_by_time: {timestamp: T_i_l} as returned by BoxLoader.load_poses().
+    poses_by_time: {timestamp: T_i_s} as returned by BoxLoader.load_poses().
 
-    With crop_lidar_to_tracks, only the part of the lidar trajectory within
+    With crop_sensor_to_tracks, only the part of the sensor trajectory within
     the tracks' observation time span (plus padding) is drawn.
     """
     import matplotlib.pyplot as plt
@@ -84,22 +84,22 @@ def plot_tracks(track_set, poses_by_time, save=None, crop_lidar_to_tracks=False)
         ax.annotate(str(track_id), centers[0], textcoords="offset points",
                     xytext=(6, 6), fontsize=9, color="0.3")
 
-    # Also plot the lidar position + orientation
-    T_l2_l_vec = np.array([0, 0, 0, 0, 0, np.pi / 4]).reshape(6, 1)  # Rotate poses to direction of motion
-    T_l_l2 = se3op.vec2tran(-T_l2_l_vec)
+    # Also plot the sensor position + orientation
+    T_s2_s_vec = np.array([0, 0, 0, 0, 0, np.pi / 4]).reshape(6, 1)  # Rotate poses to direction of motion
+    T_s_s2 = se3op.vec2tran(-T_s2_s_vec)
     times = sorted(poses_by_time)
-    if crop_lidar_to_tracks:
-        pad = 2.0  # seconds of lidar trajectory to keep around the tracks' time span
+    if crop_sensor_to_tracks:
+        pad = 2.0  # seconds of sensor trajectory to keep around the tracks' time span
         t_min, t_max = all_timestamps[0] - pad, all_timestamps[-1] + pad
         times = [t for t in times if t_min <= t * 1e-6 <= t_max]
     downsample_factor = 5
     times = times[::downsample_factor]
-    T_i_l_poses = np.array([poses_by_time[t] @ T_l_l2 for t in times])
-    lidar_positions = np.array([pose[:3, 3] for pose in T_i_l_poses])
-    lidar_yaws = np.array([-se3op.tran2vec(pose)[5] for pose in T_i_l_poses])
-    ax.plot(lidar_positions[:, 0], lidar_positions[:, 1], color="orange", linewidth=1, zorder=1)
-    ax.quiver(lidar_positions[:, 0], lidar_positions[:, 1],
-              np.sin(lidar_yaws), np.cos(lidar_yaws),
+    T_i_s_poses = np.array([poses_by_time[t] @ T_s_s2 for t in times])
+    sensor_positions = np.array([pose[:3, 3] for pose in T_i_s_poses])
+    sensor_yaws = np.array([-se3op.tran2vec(pose)[5] for pose in T_i_s_poses])
+    ax.plot(sensor_positions[:, 0], sensor_positions[:, 1], color="orange", linewidth=1, zorder=1)
+    ax.quiver(sensor_positions[:, 0], sensor_positions[:, 1],
+              np.sin(sensor_yaws), np.cos(sensor_yaws),
               color="orange", scale=20, width=0.005, zorder=2, alpha=0.5)
 
     if len(track_set) <= 20:  # a legend with hundreds of tracks hides the plot
@@ -135,7 +135,7 @@ def main():
         save = args.save if args.save.is_absolute() else config["output_dir"] / args.save
         save.parent.mkdir(parents=True, exist_ok=True)
 
-    loader = MCTrackLoader(config["detections_csv"], config["lidar_poses"],
+    loader = MCTrackLoader(config["detections_csv"], config["sensor_poses"],
                            track_ids=args.tracks)
     track_set = loader.load()
     if args.tracks is None:
@@ -144,7 +144,7 @@ def main():
     else:
         track_set = optimize_all_tracks(track_set)
     plot_tracks(track_set, loader.load_poses(), save=save,
-                crop_lidar_to_tracks=args.tracks is not None)
+                crop_sensor_to_tracks=args.tracks is not None)
 
 
 if __name__ == "__main__":

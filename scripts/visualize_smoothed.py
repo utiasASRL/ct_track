@@ -1,8 +1,8 @@
 """Interactively browse per-track smoothing results.
 
 Reads the run folder produced by smooth_trajectories.py (the original and
-SMOOTHED_ CSVs, and the lidar poses recorded in its config.yaml) and shows a
-local BEV plot for one track at a time: the ego (lidar) trajectory around
+SMOOTHED_ CSVs, and the sensor poses recorded in its config.yaml) and shows a
+local BEV plot for one track at a time: the ego (sensor) trajectory around
 that track's time span, its original boxes, and its smoothed boxes overlaid.
 
 Usage:
@@ -34,17 +34,17 @@ import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 
 
-def _load_lidar_trajectory(poses_by_time):
-    """Return (times_us, positions[N,2], yaws[N]) for the full lidar trajectory.
+def _load_sensor_trajectory(poses_by_time):
+    """Return (times_us, positions[N,2], yaws[N]) for the full sensor trajectory.
 
-    poses_by_time: {timestamp: T_i_l} as returned by BoxLoader.load_poses().
+    poses_by_time: {timestamp: T_i_s} as returned by BoxLoader.load_poses().
     """
-    T_l2_l_vec = np.array([0, 0, 0, 0, 0, np.pi / 4]).reshape(6, 1)  # rotate to direction of motion
-    T_l_l2 = se3op.vec2tran(-T_l2_l_vec)
+    T_s2_s_vec = np.array([0, 0, 0, 0, 0, np.pi / 4]).reshape(6, 1)  # rotate to direction of motion
+    T_s_s2 = se3op.vec2tran(-T_s2_s_vec)
     times = sorted(poses_by_time)
-    T_i_l_poses = np.array([poses_by_time[t] @ T_l_l2 for t in times])
-    positions = T_i_l_poses[:, :2, 3]
-    yaws = -np.array([se3op.tran2vec(pose)[5] for pose in T_i_l_poses])
+    T_i_s_poses = np.array([poses_by_time[t] @ T_s_s2 for t in times])
+    positions = T_i_s_poses[:, :2, 3]
+    yaws = -np.array([se3op.tran2vec(pose)[5] for pose in T_i_s_poses])
     return np.array(times, dtype=float), positions, yaws
 
 
@@ -86,13 +86,13 @@ def _draw_track_boxes(ax, track, color, label):
 class TrackBrowser:
     """A matplotlib window that pages through original-vs-smoothed comparisons, one track id at a time."""
 
-    def __init__(self, track_ids, orig_tracks, smoothed_tracks, lidar_times, lidar_positions, lidar_yaws):
+    def __init__(self, track_ids, orig_tracks, smoothed_tracks, sensor_times, sensor_positions, sensor_yaws):
         self.track_ids = track_ids
         self.orig_tracks = orig_tracks
         self.smoothed_tracks = smoothed_tracks
-        self.lidar_times = lidar_times
-        self.lidar_positions = lidar_positions
-        self.lidar_yaws = lidar_yaws
+        self.sensor_times = sensor_times
+        self.sensor_positions = sensor_positions
+        self.sensor_yaws = sensor_yaws
         self.idx = 0
         self._pan_start = None
         self._pan_busy = False
@@ -222,8 +222,8 @@ class TrackBrowser:
         pad = 2.0  # seconds of ego trajectory to keep around the track's time span
         t_min_us = (min(timestamps) - pad) * 1e6
         t_max_us = (max(timestamps) + pad) * 1e6
-        lo, hi = np.searchsorted(self.lidar_times, [t_min_us, t_max_us])
-        positions, yaws = self.lidar_positions[lo:hi], self.lidar_yaws[lo:hi]
+        lo, hi = np.searchsorted(self.sensor_times, [t_min_us, t_max_us])
+        positions, yaws = self.sensor_positions[lo:hi], self.sensor_yaws[lo:hi]
         if len(positions):
             ax.plot(positions[:, 0], positions[:, 1], color="orange", linewidth=1, zorder=0, label="ego")
             ax.quiver(positions[:, 0], positions[:, 1], np.sin(yaws), np.cos(yaws),
@@ -262,9 +262,9 @@ def main():
                 f"{path} not found; is {run_dir} an output folder from smooth_trajectories.py?"
             )
 
-    orig_loader = MCTrackLoader(original_csv, config["lidar_poses"], track_ids=args.tracks)
+    orig_loader = MCTrackLoader(original_csv, config["sensor_poses"], track_ids=args.tracks)
     orig_tracks = orig_loader.load()
-    smoothed_tracks = MCTrackLoader(smoothed_csv, config["lidar_poses"], track_ids=args.tracks).load()
+    smoothed_tracks = MCTrackLoader(smoothed_csv, config["sensor_poses"], track_ids=args.tracks).load()
 
     track_ids = args.tracks
     if track_ids is None:
@@ -272,9 +272,9 @@ def main():
     if not track_ids:
         raise SystemExit("No tracks found to browse.")
 
-    lidar_times, lidar_positions, lidar_yaws = _load_lidar_trajectory(orig_loader.load_poses())
+    sensor_times, sensor_positions, sensor_yaws = _load_sensor_trajectory(orig_loader.load_poses())
     print(f"Browsing {len(track_ids)} track(s); Left/Right to page, q to quit")
-    TrackBrowser(track_ids, orig_tracks, smoothed_tracks, lidar_times, lidar_positions, lidar_yaws)
+    TrackBrowser(track_ids, orig_tracks, smoothed_tracks, sensor_times, sensor_positions, sensor_yaws)
     plt.show()
 
 
