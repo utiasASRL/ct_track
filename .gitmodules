@@ -1,6 +1,3 @@
 [submodule "external/pysteam"]
 	path = external/pysteam
 	url = git@github.com:utiasASRL/pysteam.git
-[submodule "external/pyboreas"]
-	path = external/pyboreas
-	url = git@github.com:utiasASRL/pyboreas.git

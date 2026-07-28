@@ -18,7 +18,6 @@ from script_config import load_script_config
 
 import numpy as np
 from pylgmath import se3op
-from pyboreas.utils.odometry import read_traj_file_gt
 
 from ct_track import MCTrackLoader
 from ct_track.ct_trajectory import optimize_all_tracks
@@ -37,8 +36,10 @@ def box_corners_bev(box):
     return corners @ C_i_b_SO2.T + box.pose[:2, 3]
 
 
-def plot_tracks(track_set, lidar_poses_path, save=None, crop_lidar_to_tracks=False):
+def plot_tracks(track_set, poses_by_time, save=None, crop_lidar_to_tracks=False):
     """Plot the BEV history of every track in a TrackSet.
+
+    poses_by_time: {timestamp: T_i_l} as returned by BoxLoader.load_poses().
 
     With crop_lidar_to_tracks, only the part of the lidar trajectory within
     the tracks' observation time span (plus padding) is drawn.
@@ -85,16 +86,15 @@ def plot_tracks(track_set, lidar_poses_path, save=None, crop_lidar_to_tracks=Fal
 
     # Also plot the lidar position + orientation
     T_l2_l_vec = np.array([0, 0, 0, 0, 0, np.pi / 4]).reshape(6, 1)  # Rotate poses to direction of motion
-    T_l2_l = se3op.vec2tran(T_l2_l_vec)
-    lid_poses, lid_times = read_traj_file_gt(str(lidar_poses_path), T_ab=T_l2_l, dim=3)
+    T_l_l2 = se3op.vec2tran(-T_l2_l_vec)
+    times = sorted(poses_by_time)
     if crop_lidar_to_tracks:
         pad = 2.0  # seconds of lidar trajectory to keep around the tracks' time span
         t_min, t_max = all_timestamps[0] - pad, all_timestamps[-1] + pad
-        lid_poses = [T for T, t in zip(lid_poses, lid_times) if t_min <= t * 1e-6 <= t_max]
+        times = [t for t in times if t_min <= t * 1e-6 <= t_max]
     downsample_factor = 5
-    poses = np.array(lid_poses)[::downsample_factor]
-    # Invert poses to get lidar trajectory in ENU frame
-    T_i_l_poses = np.linalg.inv(poses)
+    times = times[::downsample_factor]
+    T_i_l_poses = np.array([poses_by_time[t] @ T_l_l2 for t in times])
     lidar_positions = np.array([pose[:3, 3] for pose in T_i_l_poses])
     lidar_yaws = np.array([-se3op.tran2vec(pose)[5] for pose in T_i_l_poses])
     ax.plot(lidar_positions[:, 0], lidar_positions[:, 1], color="orange", linewidth=1, zorder=1)
@@ -143,7 +143,7 @@ def main():
               "skipping optimization since it would take a very long time.")
     else:
         track_set = optimize_all_tracks(track_set)
-    plot_tracks(track_set, config["lidar_poses"], save=save,
+    plot_tracks(track_set, loader.load_poses(), save=save,
                 crop_lidar_to_tracks=args.tracks is not None)
 
 

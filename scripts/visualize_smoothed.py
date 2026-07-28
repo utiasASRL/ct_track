@@ -16,7 +16,6 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-from pyboreas.utils.odometry import read_traj_file_gt
 from pylgmath import se3op
 
 from script_config import load_script_config
@@ -35,15 +34,18 @@ import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 
 
-def _load_lidar_trajectory(lidar_poses_path):
-    """Return (times_us, positions[N,2], yaws[N]) for the full lidar trajectory."""
+def _load_lidar_trajectory(poses_by_time):
+    """Return (times_us, positions[N,2], yaws[N]) for the full lidar trajectory.
+
+    poses_by_time: {timestamp: T_i_l} as returned by BoxLoader.load_poses().
+    """
     T_l2_l_vec = np.array([0, 0, 0, 0, 0, np.pi / 4]).reshape(6, 1)  # rotate to direction of motion
-    T_l2_l = se3op.vec2tran(T_l2_l_vec)
-    lid_poses, lid_times = read_traj_file_gt(str(lidar_poses_path), T_ab=T_l2_l, dim=3)
-    T_i_l_poses = np.linalg.inv(np.array(lid_poses))
+    T_l_l2 = se3op.vec2tran(-T_l2_l_vec)
+    times = sorted(poses_by_time)
+    T_i_l_poses = np.array([poses_by_time[t] @ T_l_l2 for t in times])
     positions = T_i_l_poses[:, :2, 3]
     yaws = -np.array([se3op.tran2vec(pose)[5] for pose in T_i_l_poses])
-    return np.array(lid_times, dtype=float), positions, yaws
+    return np.array(times, dtype=float), positions, yaws
 
 
 def _draw_track_boxes(ax, track, color, label):
@@ -260,7 +262,8 @@ def main():
                 f"{path} not found; is {run_dir} an output folder from smooth_trajectories.py?"
             )
 
-    orig_tracks = MCTrackLoader(original_csv, config["lidar_poses"], track_ids=args.tracks).load()
+    orig_loader = MCTrackLoader(original_csv, config["lidar_poses"], track_ids=args.tracks)
+    orig_tracks = orig_loader.load()
     smoothed_tracks = MCTrackLoader(smoothed_csv, config["lidar_poses"], track_ids=args.tracks).load()
 
     track_ids = args.tracks
@@ -269,7 +272,7 @@ def main():
     if not track_ids:
         raise SystemExit("No tracks found to browse.")
 
-    lidar_times, lidar_positions, lidar_yaws = _load_lidar_trajectory(config["lidar_poses"])
+    lidar_times, lidar_positions, lidar_yaws = _load_lidar_trajectory(orig_loader.load_poses())
     print(f"Browsing {len(track_ids)} track(s); Left/Right to page, q to quit")
     TrackBrowser(track_ids, orig_tracks, smoothed_tracks, lidar_times, lidar_positions, lidar_yaws)
     plt.show()

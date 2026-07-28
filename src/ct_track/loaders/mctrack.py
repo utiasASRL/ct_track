@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import yaml
-from pyboreas.utils.odometry import read_traj_file_gt
 from pylgmath import Transformation, so3op, se3op
 
 from ..data_types import Box
@@ -29,6 +28,37 @@ _ROT_Z_PI = np.diag([-1.0, -1.0, 1.0, 1.0])
 def load_config(path=DEFAULT_CONFIG_PATH):
     with open(path) as f:
         return yaml.safe_load(f)
+
+
+def _yaw_pitch_roll_to_rot(yaw, pitch, roll):
+    """Intrinsic yaw-then-pitch-then-roll rotation matrix (Boreas applanix convention)."""
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cr, sr = np.cos(roll), np.sin(roll)
+    C_yaw = np.array([[cy, sy, 0], [-sy, cy, 0], [0, 0, 1]])
+    C_pitch = np.array([[cp, 0, -sp], [0, 1, 0], [sp, 0, cp]])
+    C_roll = np.array([[1, 0, 0], [0, cr, sr], [0, -sr, cr]])
+    return C_roll @ C_pitch @ C_yaw
+
+
+def load_lidar_poses(path) -> dict:
+    """Parse a Boreas applanix lidar_poses.csv into {timestamp_us: T_i_l}.
+
+    Rows (after the header) are comma-separated: time, x, y, z, vx, vy, vz,
+    roll, pitch, yaw, ... (trailing columns, e.g. covariance, are ignored).
+    T_i_l is the lidar pose in the world/inertial frame.
+    """
+    poses_by_time = {}
+    with open(path) as f:
+        next(f)  # header
+        for line in f:
+            fields = [float(v) for v in line.strip().split(",") if v]
+            timestamp_us = int(fields[0])
+            T_i_l = np.eye(4)
+            T_i_l[:3, 3] = fields[1:4]
+            T_i_l[:3, :3] = _yaw_pitch_roll_to_rot(fields[9], fields[8], fields[7])
+            poses_by_time[timestamp_us] = T_i_l
+    return poses_by_time
 
 
 class MCTrackLoader(BoxLoader):
@@ -61,11 +91,12 @@ class MCTrackLoader(BoxLoader):
         self.lidar_poses_path = lidar_poses_path
         self.track_ids = None if track_ids is None else {str(t) for t in track_ids}
 
+    def load_poses(self) -> dict:
+        """Load T_i_l (lidar-to-world) poses, keyed by frame timestamp in microseconds."""
+        return load_lidar_poses(self.lidar_poses_path)
+
     def iter_boxes(self):
-        lid_poses, times = read_traj_file_gt(str(self.lidar_poses_path), T_ab=np.eye(4), dim=3)
-        T_i_l_by_time = {
-            t: Transformation(T_ba=T).inverse().matrix() for t, T in zip(times, lid_poses)
-        }
+        T_i_l_by_time = self.load_poses()
         with open(self.csv_path, newline="") as f:
             for line_num, row in enumerate(csv.DictReader(f), start=2):
                 if any(value is None or value == "" for value in row.values()):
@@ -85,8 +116,10 @@ class MCTrackLoader(BoxLoader):
         Inverts the load-time transforms. The cls column is not stored in Box,
         so it is written as a constant 1.
         """
-        lid_poses, times = read_traj_file_gt(str(self.lidar_poses_path), T_ab=np.eye(4), dim=3)
-        T_l_i_by_time = dict(zip(times, lid_poses))
+        T_l_i_by_time = {
+            t: Transformation(T_ba=T_i_l).inverse().matrix()
+            for t, T_i_l in self.load_poses().items()
+        }
         with open(path, "w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(EXPECTED_COLUMNS)

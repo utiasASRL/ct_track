@@ -66,3 +66,13 @@ class BoxLoader(abc.ABC):
     def write_boxes(self, path, pairs: Iterable[Tuple[str, Box]], lwh_by_track: dict) -> None:
         """Write ordered (track_id, Box) pairs to path in the dataset format,
         using lwh_by_track[track_id] in place of each box's own lwh."""
+
+    @abc.abstractmethod
+    def load_poses(self) -> dict:
+        """Load the sensor poses backing this loader's boxes.
+
+        Returns {timestamp: T_i_l}, T_i_l being the 4x4 SE(3) transform from
+        the sensor (e.g. lidar) frame to the world/inertial frame at that
+        timestamp, keyed in the same timestamp units used by iter_boxes/
+        write_boxes.
+        """
