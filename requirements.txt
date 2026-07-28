@@ -1,4 +1,3 @@
 # Requires submodules checked out first: git submodule update --init --recursive
 -e .
 -e external/pysteam
--e external/pyboreas
