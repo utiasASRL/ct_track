@@ -66,6 +66,16 @@ class Track:
             )
         self._trajectory = value
 
+    @property
+    def start_timestamp(self) -> Optional[float]:
+        """Earliest timestamp among the track's boxes, or None if empty."""
+        return min(self._boxes) if self._boxes else None
+
+    @property
+    def end_timestamp(self) -> Optional[float]:
+        """Latest timestamp among the track's boxes, or None if empty."""
+        return max(self._boxes) if self._boxes else None
+
     def add_box(self, box: Box):
         """Insert a box, keyed by its own timestamp."""
         if not isinstance(box, Box):
