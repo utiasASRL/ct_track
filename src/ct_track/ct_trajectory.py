@@ -96,18 +96,59 @@ def _disambiguated_states(track):
         yield box.timestamp, pose, velocity
 
 
+def _rolling_median(values, window):
+    """Centered rolling median along axis 0, with shrinking windows at the edges."""
+    n = len(values)
+    half = window // 2
+    return np.array([
+        np.median(values[max(0, i - half):min(n, i + half + 1)], axis=0) for i in range(n)
+    ])
+
+
+def _circular_rolling_median(angles, window):
+    """Centered rolling median of angles (radians), wrap-aware via sin/cos."""
+    n = len(angles)
+    half = window // 2
+    return np.array([
+        np.arctan2(
+            np.median(np.sin(angles[max(0, i - half):min(n, i + half + 1)])),
+            np.median(np.cos(angles[max(0, i - half):min(n, i + half + 1)])),
+        )
+        for i in range(n)
+    ])
+
+
 def optimize_track(track, config=None):
     """Optimize one track; returns a new '<id>_opt' Track with its trajectory."""
     if config is None:
         config = load_config()
 
+    disambiguated = list(_disambiguated_states(track))
+
+    # Robust (median-smoothed) pose/velocity, used only to seed each knot's
+    # initial state so a single outlier measurement doesn't become that
+    # knot's initial guess -- the actual cost terms below still use the raw
+    # per-frame measurements. Yaw is smoothed circularly since it wraps.
+    window = config["init_median_window"]
+    vecs = np.array([se3op.tran2vec(T_i_b).flatten() for _, T_i_b, _ in disambiguated])
+    velocities = np.array([velocity for _, _, velocity in disambiguated])
+    init_translations = _rolling_median(vecs[:, :3], window)
+    init_yaws = _circular_rolling_median(vecs[:, 5], window)
+    init_velocities = _rolling_median(velocities, window)
+
     # states with initial conditions, and a separate copy of the measurements
     # to prevent them being modified by the solver
     states = []
     states_measurements = []
-    for t, T_i_b, velocity in _disambiguated_states(track):
-        T_b_i = Transformation(T_ba=T_i_b).inverse()
-        w_ib_inb_state = -velocity
+    for (t, T_i_b, velocity), vec, init_translation, init_yaw, init_velocity in zip(
+        disambiguated, vecs, init_translations, init_yaws, init_velocities
+    ):
+        init_vec = vec.copy()
+        init_vec[:3] = init_translation
+        init_vec[5] = init_yaw
+        T_i_b_init = se3op.vec2tran(init_vec.reshape(6, 1))
+        T_b_i = Transformation(T_ba=T_i_b_init).inverse()
+        w_ib_inb_state = -init_velocity
         states.append((t, T_b_i, w_ib_inb_state))
         T_b_i_meas = Transformation(T_ba=T_i_b).inverse()
         w_bi_inb_meas = velocity[:2]

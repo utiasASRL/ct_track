@@ -3,4 +3,4 @@ detections_csv: /home/dl/Documents/phd/data/boreas/boreas-2024-12-04-11-45/final
 sensor_poses: /home/dl/Documents/phd/data/boreas/boreas-2024-12-04-11-45/applanix/lidar_poses.csv
 output_dir: /home/dl/Documents/phd/data/tracking/output
 # Maximum number of parallel worker processes for batch scripts.
-max_threads: 14
+max_threads: 10
