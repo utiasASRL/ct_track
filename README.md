@@ -15,7 +15,8 @@ Core pieces:
   world (ENU) frame. Boxes may be given in any sensor frame (lidar, camera, radar, ...); a loader
   just needs to supply the poses of that frame, see [Adding a loader](#adding-a-loader).
 - `ct_trajectory` — builds and solves the continuous-time optimization problem that fits a
-  trajectory to each track's boxes.
+  trajectory to each track's boxes, and merges fragmented tracks back together (see
+  [Merging fragmented tracks](#merging-fragmented-tracks)).
 
 ## Installation
 
@@ -69,6 +70,9 @@ detections_csv: /path/to/final_ps_dict_mctrack.csv   # MCTrack detection/track C
 sensor_poses: /path/to/applanix/lidar_poses.csv       # poses for the boxes' sensor frame
 output_dir: /path/to/output                           # where smooth_trajectories.py writes runs
 max_threads: 14                                       # optional; caps smooth_trajectories.py workers
+merge_tracks: false                                   # optional; merge fragmented tracks after
+                                                       # optimization (smooth_trajectories.py,
+                                                       # visualize.py), see Merging fragmented tracks
 ```
 
 `detections_csv` and `sensor_poses` are handed straight to `MCTrackLoader`, so anything documented
@@ -82,6 +86,12 @@ writes the smoothed boxes back out as an MCTrack CSV plus per-track checkpoints,
 `<output_dir>/<detections_csv stem>/`. Runs are resumable: rerunning with the same config picks up
 already-checkpointed tracks instead of re-optimizing them.
 
+With `merge_tracks: true` in the config, fragmented tracks are merged (see
+[Merging fragmented tracks](#merging-fragmented-tracks)) as an extra pass after every track is
+smoothed and the unmerged `SMOOTHED_`/`smoothed_track_set.npz` are written; the merged result is
+saved alongside them as its own `MERGED_<detections_csv name>` / `merged_track_set.npz`, the same
+outputs `merge_tracks.py` produces.
+
 ```bash
 python scripts/smooth_trajectories.py
 python scripts/smooth_trajectories.py --tracks 4001 4041   # restrict to a subset, for debugging
@@ -92,23 +102,44 @@ python scripts/smooth_trajectories.py --config my_config.yaml
 
 Plots the full bird's-eye-view history of every track in `detections_csv` (or a chosen subset),
 alongside the sensor trajectory. With `--tracks`, the selected tracks are also optimized and shown
-next to their raw detections.
+next to their raw detections. `--merge`/`--no-merge` override the config's `merge_tracks` for this
+run (merging only runs when `--tracks` triggers optimization in the first place).
 
 ```bash
 python scripts/visualize.py                        # all tracks, no optimization
 python scripts/visualize.py --tracks 4001 4041      # selected tracks, raw + optimized
 python scripts/visualize.py --tracks 4001 --save tracks.png   # save instead of showing a window
+python scripts/visualize.py --tracks 4001 4041 --merge   # ... and merge mergeable fragments first
 ```
 
 ### `scripts/visualize_smoothed.py`
 
 An interactive browser over a `smooth_trajectories.py` output folder: pages through tracks one at a
 time, showing the original boxes, the smoothed boxes, and the local sensor trajectory around that
-track's time span.
+track's time span. By default it only browses tracks actually present in `SMOOTHED_`/
+`merged_track_set.npz` (not every track in the raw detections CSV, which may cover the whole
+sequence even if smoothing itself was restricted via `--tracks`). If the run was also merged
+(`merged_track_set.npz` present), each merged track gets an extra page of its own: its original
+component tracks (one color each) alongside the final merged track, so you can see how the
+fragments got stitched together.
 
 ```bash
 python scripts/visualize_smoothed.py <run_dir>
 python scripts/visualize_smoothed.py <run_dir> --tracks 4001 4041
+```
+
+### `scripts/merge_tracks.py`
+
+Merges fragmented tracks in an existing `smooth_trajectories.py` run, without re-optimizing
+anything: it rebuilds each track's trajectory straight from `smoothed_track_set.npz`'s boxes
+and its saved `qcd` (see [Merging fragmented tracks](#merging-fragmented-tracks)), merges what it
+can, and writes `MERGED_<detections_csv name>` and `merged_track_set.npz` into the same run folder.
+Useful when you enabled merging after the fact, or want to retry it with different merge thresholds
+without re-smoothing.
+
+```bash
+python scripts/merge_tracks.py <run_dir>
+python scripts/merge_tracks.py <run_dir> --tracks 4001 4041
 ```
 
 ## Interfacing with the data structs
@@ -132,6 +163,17 @@ for track in subset.tracks.values():
 `sample` requires the track to already have a fitted `trajectory` (see `ct_trajectory` below); the
 returned `Box` uses the track's mean `(l, w, h)` and a placeholder score of `1.0`, since a sampled
 pose/velocity has no associated detection confidence.
+
+`TrackSet.save()`/`.load()` don't persist trajectories directly (`TrackSet.save(path, qcd=...)`
+does persist the `qcd` they were built with though, and `TrackSet.load()` picks it up
+automatically as `TrackSet.qcd`). A track's boxes *are* its trajectory's knots, so a trajectory can
+be rebuilt from saved boxes without re-optimizing, given that `qcd`:
+
+```python
+for track in track_set.tracks.values():
+    if len(track) > 0:
+        track.rebuild_trajectory(track_set.qcd)   # cheap: no solver involved
+```
 
 ## Adding a loader
 
@@ -178,9 +220,49 @@ solver:
   type: lev_marq       # one of: gauss_newton, dogleg, lev_marq
   max_iterations: 14
   verbose: true
+
+merge:
+  max_time_gap: 5.0        # seconds between one track's end and the other's start
+  max_position_dist: 3.0   # meters between sampled box centers
+  max_yaw_dist: 0.3        # radians between sampled box headings
+  max_velocity_dist: 6.0   # m/s between sampled forward (body-x) velocities
 ```
 
 `qcd`/`vel_noise`/`pose_noise` are diagonal noise terms (not full covariance matrices), and `type`
 must be one of the solvers registered in `ct_trajectory.SOLVERS`. This config is independent of any
 loader's config: it governs the trajectory fit itself, regardless of which loader produced the
-`Box`es being fit.
+`Box`es being fit. `merge` configures fragment merging, see below.
+
+## Merging fragmented tracks
+
+A single physical object can end up split across multiple track ids (e.g. an occlusion breaks
+tracking briefly). `ct_trajectory.merge_all_tracks(track_set, config=None)` repeatedly merges
+mergeable fragments in a `TrackSet` until none remain; `merge_track(track, track_set, config=None)`
+merges just one track with its closest mergeable candidate. Both need every input track to already
+have a fitted `trajectory`.
+
+Two tracks are merge candidates when:
+- one track's end and the other's start are within `merge.max_time_gap` seconds of each other, and
+- both trajectories, sampled at the midpoint of that gap, land within `max_position_dist`,
+  `max_yaw_dist`, and `max_velocity_dist` of each other (`ct_trajectory._box_distance`) — i.e. the
+  two fragments' predicted motion agrees at the point they'd join.
+
+Merging two tracks combines their boxes and re-fits a single trajectory over the result (so a
+merged track behaves exactly like a track that was never fragmented), printing a line for every
+merge as it happens. Chains of fragments (A meets B, then AB meets C) are merged in successive
+passes within one `merge_all_tracks` call.
+
+```python
+from ct_track.ct_trajectory import merge_all_tracks
+
+merged = merge_all_tracks(track_set)   # all tracks in track_set must already have a trajectory
+```
+
+Two scripts drive this:
+- `smooth_trajectories.py`, when `merge_tracks: true` is set in `scripts/config.yaml`, merges as a
+  final pass after smoothing every track (see [scripts/smooth_trajectories.py](#scriptssmooth_trajectoriespy)).
+- `merge_tracks.py` merges an already-smoothed run after the fact, without re-optimizing anything:
+  it rebuilds trajectories straight from `smoothed_track_set.npz`'s boxes and its saved `qcd` (see
+  [Interfacing with the data structs](#interfacing-with-the-data-structs)) rather than re-running
+  the solver, since a track's boxes *are* its trajectory's knots (see
+  [scripts/merge_tracks.py](#scriptsmerge_trackspy)).

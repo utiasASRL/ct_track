@@ -2,7 +2,12 @@
 from types import MappingProxyType
 from typing import Mapping, Optional
 
+import numpy as np
+from pylgmath import Transformation
+from pysteam.evaluable.se3 import SE3StateVar
+from pysteam.evaluable.vspace import VSpaceStateVar
 from pysteam.trajectory import Interface as TrajectoryInterface, Time
+from pysteam.trajectory.const_vel import Interface as ConstVelInterface
 
 from .box import Box
 
@@ -117,6 +122,33 @@ class Track:
             lwh=self.mean_lwh(),
             score=1.0,
         )
+
+    def rebuild_trajectory(self, qcd) -> None:
+        """Reattach a trajectory built directly from this track's boxes.
+
+        A box's pose/velocity *is* a trajectory knot's state (see
+        ct_trajectory.optimize_track, which writes boxes out from exactly
+        these knots after solving), so the trajectory can be reconstructed
+        knot-for-knot without re-running the solver -- useful after loading
+        already-optimized boxes back from disk, where the trajectory itself
+        isn't persisted (see TrackSet.save).
+
+        qcd: constant-velocity process noise for interpolation between knots
+        (see optimization.yaml's "qcd" key) -- not recoverable from the boxes
+        themselves, since it only affects interpolation, not the knots.
+        """
+        if not self._boxes:
+            raise ValueError(f"track {self._track_id} has no boxes to build a trajectory from")
+        traj = ConstVelInterface(qcd=np.asarray(qcd))
+        for box in sorted(self._boxes.values(), key=lambda b: b.timestamp):
+            T_b_i = Transformation(T_ba=box.pose).inverse()
+            w_ib_inb = -box.velocity
+            traj.add_knot(
+                time=Time(secs=box.timestamp),
+                T_k0=SE3StateVar(T_b_i),
+                w_0k_ink=VSpaceStateVar(w_ib_inb),
+            )
+        self.trajectory = traj
 
     def __len__(self):
         return len(self._boxes)

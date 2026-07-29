@@ -49,7 +49,7 @@ from script_config import DEFAULT_CONFIG_PATH, load_script_config
 
 from ct_track import MCTrackLoader, TrackSet
 from ct_track.ct_trajectory import DEFAULT_CONFIG_PATH as OPT_DEFAULT_CONFIG_PATH
-from ct_track.ct_trajectory import load_config, optimize_track
+from ct_track.ct_trajectory import load_config, merge_all_tracks, optimize_track
 
 
 def _smooth_track(args):
@@ -200,12 +200,34 @@ def main():
 
     out_path = run_dir / f"SMOOTHED_{config['detections_csv'].name}"
     loader.save(smoothed, out_path)
-    smoothed.save(run_dir / "smoothed_track_set")
+    smoothed.save(run_dir / "smoothed_track_set", qcd=opt_config["qcd"])
     n_boxes = sum(len(track) for track in smoothed.tracks.values())
     summary = f"Saved {len(smoothed)} tracks ({n_boxes} boxes) to {run_dir}"
     if failed:
         summary += f"; {len(failed)} track(s) failed and kept their original boxes: {failed}"
     print(summary)
+
+    if config["merge_tracks"]:
+        print("Merging fragmented tracks...")
+        # Rebuild trajectories directly from the (already-optimized) boxes
+        # rather than re-running the solver -- _smooth_track drops the
+        # trajectory before returning since it can't be pickled back to this
+        # process (see its docstring).
+        for track in smoothed.tracks.values():
+            if len(track) > 0:
+                track.rebuild_trajectory(opt_config["qcd"])
+        merged = merge_all_tracks(smoothed, opt_config)
+        print(f"Merged {len(smoothed)} tracks down to {len(merged)}")
+
+        # Kept separate from SMOOTHED_/smoothed_track_set.npz (same convention
+        # as merge_tracks.py): merged track ids like "4001+4041" aren't valid
+        # MCTrack track ids (MCTrackLoader.iter_boxes int()s them), so they
+        # can't round-trip through the same CSV/npz as the per-track result.
+        merged_csv = run_dir / f"MERGED_{config['detections_csv'].name}"
+        loader.save(merged, merged_csv)
+        merged.save(run_dir / "merged_track_set", qcd=opt_config["qcd"])
+        n_merged_boxes = sum(len(track) for track in merged.tracks.values())
+        print(f"Saved {len(merged)} tracks ({n_merged_boxes} boxes) to {run_dir}")
 
 
 if __name__ == "__main__":

@@ -4,3 +4,7 @@ sensor_poses: /home/dl/Documents/phd/data/boreas/boreas-2024-12-04-11-45/applani
 output_dir: /home/dl/Documents/phd/data/tracking/output
 # Maximum number of parallel worker processes for batch scripts.
 max_threads: 10
+# Merge fragmented tracks (see ct_trajectory.merge_all_tracks) after
+# optimization, wherever a script optimizes tracks. Merge thresholds live in
+# ct_track's own config (src/ct_track/config/optimization.yaml, "merge" key).
+merge_tracks: true

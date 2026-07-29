@@ -20,7 +20,7 @@ import numpy as np
 from pylgmath import se3op
 
 from ct_track import MCTrackLoader
-from ct_track.ct_trajectory import optimize_all_tracks
+from ct_track.ct_trajectory import merge_all_tracks, optimize_all_tracks
 
 import matplotlib
 
@@ -126,6 +126,11 @@ def main():
     parser.add_argument("--save", type=Path, default=None,
                         help="Save the plot to this file instead of showing it; "
                              "relative paths go into the config's output_dir")
+    parser.add_argument("--merge", dest="merge", action="store_true", default=None,
+                        help="Merge fragmented tracks after optimization "
+                             "(overrides config.yaml's merge_tracks: true)")
+    parser.add_argument("--no-merge", dest="merge", action="store_false",
+                        help="Don't merge tracks (overrides config.yaml's merge_tracks: false)")
     args = parser.parse_args()
     matplotlib.use("Agg" if args.save else "TkAgg")
     config = load_script_config(args.config)
@@ -135,14 +140,21 @@ def main():
         save = args.save if args.save.is_absolute() else config["output_dir"] / args.save
         save.parent.mkdir(parents=True, exist_ok=True)
 
+    merge = config["merge_tracks"] if args.merge is None else args.merge
+
     loader = MCTrackLoader(config["detections_csv"], config["sensor_poses"],
                            track_ids=args.tracks)
     track_set = loader.load()
     if args.tracks is None:
         print(f"No --tracks given: loaded all {len(track_set)} tracks; "
               "skipping optimization since it would take a very long time.")
+        if merge:
+            print("Skipping merge too: it requires optimized trajectories.")
     else:
         track_set = optimize_all_tracks(track_set)
+        if merge:
+            print("Merging fragmented tracks after optimization")
+            track_set = merge_all_tracks(track_set)
     plot_tracks(track_set, loader.load_poses(), save=save,
                 crop_sensor_to_tracks=args.tracks is not None)
 

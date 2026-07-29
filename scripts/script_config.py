@@ -19,4 +19,5 @@ def load_script_config(path=None):
         config[key] = Path(config[key]).expanduser()
     if "max_threads" in config:
         config["max_threads"] = int(config["max_threads"])
+    config["merge_tracks"] = bool(config.get("merge_tracks", False))
     return config

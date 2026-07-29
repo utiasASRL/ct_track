@@ -14,12 +14,16 @@ class TrackSet:
     """A grouping of Tracks, keyed by track_id.
 
     tracks: {track_id: Track}; insert via add_track.
+    qcd: the constant-velocity process noise this set's trajectories were
+        (re)built with, if known; set automatically by load() from whatever
+        save() persisted, None otherwise.
 
     All fields are validated on assignment; tracks is exposed as a read-only view.
     """
 
     def __init__(self, tracks=None):
         self.tracks = {} if tracks is None else tracks
+        self.qcd = None
 
     @property
     def tracks(self) -> Mapping[str, Track]:
@@ -93,19 +97,26 @@ class TrackSet:
         """Return all timestamps with at least one box, sorted ascending."""
         return sorted({t for track in self._tracks.values() for t in track.boxes})
 
-    def save(self, path) -> Path:
+    def save(self, path, qcd=None) -> Path:
         """Save all tracks and boxes losslessly to a compressed .npz file.
 
         This is the native TrackSet snapshot format; use a BoxLoader's save()
-        to export in a dataset's own format instead. Track trajectories are
-        not persisted (re-optimize after loading to rebuild them). Returns the
-        actual path written (a .npz suffix is appended if missing).
+        to export in a dataset's own format instead. Track trajectories
+        themselves are not persisted (their knots are exactly the saved boxes,
+        see Track.rebuild_trajectory); pass qcd (the constant-velocity process
+        noise used to produce these boxes, see optimization.yaml's "qcd" key)
+        to save it alongside the boxes so load() can rebuild trajectories
+        automatically. Returns the actual path written (a .npz suffix is
+        appended if missing).
         """
         path = Path(path)
         if path.suffix != ".npz":
             path = path.with_name(path.name + ".npz")
-        if any(track.trajectory is not None for track in self._tracks.values()):
-            warnings.warn("TrackSet.save does not persist trajectories; they are dropped")
+        if qcd is None and any(track.trajectory is not None for track in self._tracks.values()):
+            warnings.warn(
+                "TrackSet.save does not persist trajectories; they are dropped. "
+                "Pass qcd= to save it, so load() can rebuild them."
+            )
         track_ids, timestamps, poses, velocities, lwhs, scores = [], [], [], [], [], []
         for track_id, track in self._tracks.items():
             for box in track.boxes.values():
@@ -115,8 +126,7 @@ class TrackSet:
                 velocities.append(box.velocity[:, 0])
                 lwhs.append(box.lwh)
                 scores.append(box.score)
-        np.savez_compressed(
-            path,
+        arrays = dict(
             all_track_ids=np.array(list(self._tracks), dtype=str),
             box_track_id=np.array(track_ids, dtype=str),
             timestamp=np.array(timestamps, dtype=float),
@@ -125,23 +135,56 @@ class TrackSet:
             lwh=np.array(lwhs, dtype=float).reshape(-1, 3),
             score=np.array(scores, dtype=float),
         )
+        if qcd is not None:
+            arrays["qcd"] = np.asarray(qcd, dtype=float)
+        np.savez_compressed(path, **arrays)
         return path
 
     @classmethod
-    def load(cls, path) -> "TrackSet":
-        """Load a TrackSet previously written by save()."""
+    def load(cls, path, qcd=None) -> "TrackSet":
+        """Load a TrackSet previously written by save().
+
+        qcd: constant-velocity process noise to rebuild trajectories with
+        (see Track.rebuild_trajectory). Defaults to whatever qcd save() was
+        given for this file, if any; pass qcd explicitly here to override it,
+        or qcd=False to skip rebuilding even if the file has one saved (e.g.
+        when the caller only needs the boxes -- rebuilding is cheap per
+        track, but adds up across a large TrackSet). If no qcd ends up
+        available, tracks come back with no trajectory.
+        """
         with np.load(Path(path)) as data:
             track_set = cls()
             for track_id in data["all_track_ids"]:
                 track_set.add_track(Track(track_id=str(track_id)))
-            for i, track_id in enumerate(data["box_track_id"]):
+            # Pull each array out of the (compressed) npz once: indexing
+            # data[key] inside the loop below would re-decompress that whole
+            # array from the archive on every iteration -- O(n^2) instead of
+            # O(n), unnoticeable for a few boxes but disastrous at real scale
+            # (a full run's tens of thousands of boxes).
+            box_track_ids = data["box_track_id"]
+            timestamps = data["timestamp"]
+            poses = data["pose"]
+            velocities = data["velocity"]
+            lwhs = data["lwh"]
+            scores = data["score"]
+            for i, track_id in enumerate(box_track_ids):
                 track_set.add_box(str(track_id), Box(
-                    timestamp=float(data["timestamp"][i]),
-                    pose=data["pose"][i],
-                    velocity=data["velocity"][i],
-                    lwh=tuple(data["lwh"][i]),
-                    score=float(data["score"][i]),
+                    timestamp=float(timestamps[i]),
+                    pose=poses[i],
+                    velocity=velocities[i],
+                    lwh=tuple(lwhs[i]),
+                    score=float(scores[i]),
                 ))
+            if qcd is None and "qcd" in data:
+                qcd = data["qcd"]
+        if qcd is False:
+            qcd = None
+        if qcd is not None:
+            qcd = np.asarray(qcd, dtype=float)
+            for track in track_set._tracks.values():
+                if len(track) > 0:
+                    track.rebuild_trajectory(qcd)
+        track_set.qcd = qcd
         return track_set
 
     def __len__(self):

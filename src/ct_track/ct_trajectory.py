@@ -59,18 +59,20 @@ def _wrap(angle):
 
 def _disambiguated_states(track):
     """Yield (timestamp, T_i_b, velocity) per box, with +/- pi heading
-    ambiguity resolved with a single reference direction per track.
+    ambiguity resolved sequentially against each previous frame.
 
     A box's yaw is only known up to +/- pi (a rectangular box fit is
     symmetric under a pi rotation about its own z-axis) -- a per-frame
     fitting artifact, not something the tracked object actually does: a
     rigid body's true heading can't discontinuously flip by pi between
-    frames. So the ambiguity is resolved with one fixed reference direction
-    for the whole track (no per-frame switching): each yaw is folded into
-    its unambiguous "axis" via the doubled-angle trick (2*yaw is the same
-    for yaw and yaw+pi, since 2*(yaw+pi) = 2*yaw + 2*pi), a robust circular
-    estimate of that axis over the track gives the reference, and each
-    frame keeps whichever of its two candidates lands closer to it.
+    consecutive (close in time) frames. So each frame's two candidates (its
+    raw yaw, or that yaw + pi) are resolved by keeping whichever lands
+    closer to the *previous* frame's already-resolved heading -- the first
+    frame has no previous frame, so it's kept as-is. This also correctly
+    tracks a genuine large turn (which a single fixed reference for the
+    whole track cannot: once the turn exceeds ~90 degrees from that
+    reference, folding against it would incorrectly snap the far side of
+    the turn back, creating a fake jump at the point of sharpest turning).
     """
     boxes = sorted(track.boxes.values(), key=lambda b: b.timestamp)
     if not boxes:
@@ -79,16 +81,15 @@ def _disambiguated_states(track):
     poses = [np.array(box.pose) for box in boxes]
     yaws = [float(se3op.tran2vec(pose)[5, 0]) for pose in poses]
 
-    doubled = np.array([2 * yaw for yaw in yaws])
-    reference = 0.5 * np.arctan2(np.median(np.sin(doubled)), np.median(np.cos(doubled)))
-    states = [
-        0 if abs(_wrap(yaw - reference)) <= abs(_wrap(yaw + np.pi - reference)) else 1
-        for yaw in yaws
-    ]
+    resolved_yaws = [yaws[0]]
+    for yaw in yaws[1:]:
+        prev = resolved_yaws[-1]
+        flipped = yaw + np.pi
+        resolved_yaws.append(yaw if abs(_wrap(yaw - prev)) <= abs(_wrap(flipped - prev)) else flipped)
 
-    for box, pose, state in zip(boxes, poses, states):
+    for box, pose, yaw, resolved_yaw in zip(boxes, poses, yaws, resolved_yaws):
         velocity = np.array(box.velocity)
-        if state == 1:
+        if abs(_wrap(resolved_yaw - yaw)) > 1e-9:
             pose = pose @ _ROT_Z_PI
             # Flipping the heading by pi flips the body x/y axes, so the
             # body-frame velocity must flip sign to stay consistent with pose.
@@ -96,26 +97,11 @@ def _disambiguated_states(track):
         yield box.timestamp, pose, velocity
 
 
-def _rolling_median(values, window):
-    """Centered rolling median along axis 0, with shrinking windows at the edges."""
-    n = len(values)
-    half = window // 2
-    return np.array([
-        np.median(values[max(0, i - half):min(n, i + half + 1)], axis=0) for i in range(n)
-    ])
-
-
-def _circular_rolling_median(angles, window):
-    """Centered rolling median of angles (radians), wrap-aware via sin/cos."""
-    n = len(angles)
-    half = window // 2
-    return np.array([
-        np.arctan2(
-            np.median(np.sin(angles[max(0, i - half):min(n, i + half + 1)])),
-            np.median(np.cos(angles[max(0, i - half):min(n, i + half + 1)])),
-        )
-        for i in range(n)
-    ])
+def _shift_pose(pose, offset):
+    """Return a copy of a 4x4 pose with offset added to its translation."""
+    shifted = np.array(pose, dtype=float)
+    shifted[:3, 3] += offset
+    return shifted
 
 
 def optimize_track(track, config=None):
@@ -125,30 +111,26 @@ def optimize_track(track, config=None):
 
     disambiguated = list(_disambiguated_states(track))
 
-    # Robust (median-smoothed) pose/velocity, used only to seed each knot's
-    # initial state so a single outlier measurement doesn't become that
-    # knot's initial guess -- the actual cost terms below still use the raw
-    # per-frame measurements. Yaw is smoothed circularly since it wraps.
-    window = config["init_median_window"]
-    vecs = np.array([se3op.tran2vec(T_i_b).flatten() for _, T_i_b, _ in disambiguated])
-    velocities = np.array([velocity for _, _, velocity in disambiguated])
-    init_translations = _rolling_median(vecs[:, :3], window)
-    init_yaws = _circular_rolling_median(vecs[:, 5], window)
-    init_velocities = _rolling_median(velocities, window)
+    # SE3StateVar perturbs with a LEFT (global-frame) Lie update
+    # (exp(xi) @ T), which is numerically ill-conditioned when a pose's
+    # translation is far from the origin: a tiny rotational perturbation
+    # gets amplified by that lever arm into a huge translation error. Boxes
+    # here carry large absolute coordinates (Boreas ENU-ish, ~1e4-1e5 m), so
+    # this could send short/weakly-constrained tracks to a wildly wrong (but
+    # still low-residual) solution. Anchor the problem near the origin for
+    # the solve, and shift back when building the output boxes below.
+    anchor = np.mean([T_i_b[:3, 3] for _, T_i_b, _ in disambiguated], axis=0)
+    disambiguated = [
+        (t, _shift_pose(T_i_b, -anchor), velocity) for t, T_i_b, velocity in disambiguated
+    ]
 
-    # states with initial conditions, and a separate copy of the measurements
-    # to prevent them being modified by the solver
+    # States are seeded directly at each knot's own measurement; a separate
+    # copy of the measurements is kept so they aren't modified by the solver.
     states = []
     states_measurements = []
-    for (t, T_i_b, velocity), vec, init_translation, init_yaw, init_velocity in zip(
-        disambiguated, vecs, init_translations, init_yaws, init_velocities
-    ):
-        init_vec = vec.copy()
-        init_vec[:3] = init_translation
-        init_vec[5] = init_yaw
-        T_i_b_init = se3op.vec2tran(init_vec.reshape(6, 1))
-        T_b_i = Transformation(T_ba=T_i_b_init).inverse()
-        w_ib_inb_state = -init_velocity
+    for t, T_i_b, velocity in disambiguated:
+        T_b_i = Transformation(T_ba=T_i_b).inverse()
+        w_ib_inb_state = -velocity
         states.append((t, T_b_i, w_ib_inb_state))
         T_b_i_meas = Transformation(T_ba=T_i_b).inverse()
         w_bi_inb_meas = velocity[:2]
@@ -195,6 +177,19 @@ def optimize_track(track, config=None):
     )
     solver.optimize()
 
+    # Shift the solved knots back to the true absolute frame, undoing the
+    # anchor subtracted above -- in place, since SE3StateVar wraps these
+    # Transformation objects by reference ("no copy!" above), so this also
+    # fixes what a later Track.sample() on `traj` returns, not just the
+    # boxes built from `states` below. A uniform translation of every knot
+    # doesn't change their *relative* geometry, so this can't disturb
+    # anything the solve already converged on -- velocity is a body-frame
+    # quantity and needs no adjustment.
+    for _, T_b_i, _ in states:
+        T_i_b = T_b_i.inverse().matrix()
+        T_i_b[:3, 3] += anchor
+        T_b_i.assign(T_ba=Transformation(T_ba=T_i_b).inverse().matrix())
+
     # Build the optimized track from the solved states
     mean_lwh = track.mean_lwh()
     opt_track = Track(track_id=f"{track.track_id}_opt", trajectory=traj)
@@ -211,18 +206,138 @@ def optimize_track(track, config=None):
     return opt_track
 
 
-def merge_all_tracks(track_set):
-    """WIP stub: merge fragmented tracks in a TrackSet."""
-    merged = TrackSet()
-    for track in track_set.tracks.values():
-        merged.add_track(merge_track(track, track_set))
-        break
-    return merged
+def _ordered_pair(track_a, track_b):
+    """Return (earlier, later) if the tracks don't temporally overlap, else None.
+
+    Equal boundary timestamps (earlier.end == later.start) count as adjacent,
+    not overlapping -- e.g. an id switch within one frame, where the two
+    tracks share a box at that exact instant. Since each track's own
+    timestamps are already unique, that shared instant is the only timestamp
+    that can ever collide between them; _merge_pair resolves it by keeping
+    the earlier track's box.
+    """
+    if track_a.end_timestamp <= track_b.start_timestamp:
+        return track_a, track_b
+    if track_b.end_timestamp <= track_a.start_timestamp:
+        return track_b, track_a
+    return None
 
 
-def merge_track(track_to_merge, track_set):
-    """WIP stub: merge one track with candidates from the rest of the set."""
-    for track in track_set.tracks.values():
-        if track is track_to_merge:
+def _box_distance(box_a, box_b):
+    """(position, yaw, forward-velocity) distances between two boxes' poses."""
+    position = float(np.linalg.norm(box_a.pose[:3, 3] - box_b.pose[:3, 3]))
+    yaw_a = float(se3op.tran2vec(box_a.pose)[5, 0])
+    yaw_b = float(se3op.tran2vec(box_b.pose)[5, 0])
+    yaw = abs(_wrap(yaw_a - yaw_b))
+    velocity = abs(float(box_a.velocity[0, 0]) - float(box_b.velocity[0, 0]))
+    return position, yaw, velocity
+
+
+def _tracks_mergeable(track_a, track_b, config):
+    """Whether two tracks are close enough in time and predicted pose to merge.
+
+    Requires both tracks to already be optimized (have a trajectory); a track
+    missing one is treated as not mergeable rather than raising, so a
+    TrackSet mixing raw and optimized tracks can be passed through as-is.
+    """
+    ordered = _ordered_pair(track_a, track_b)
+    if ordered is None:
+        return False
+    earlier, later = ordered
+    if earlier.trajectory is None or later.trajectory is None:
+        return False
+    gap = later.start_timestamp - earlier.end_timestamp
+    if gap > config["merge"]["max_time_gap"]:
+        return False
+
+    t = 0.5 * (earlier.end_timestamp + later.start_timestamp)
+    position, yaw, velocity = _box_distance(earlier.sample(t), later.sample(t))
+    return (
+        position <= config["merge"]["max_position_dist"]
+        and yaw <= config["merge"]["max_yaw_dist"]
+        and velocity <= config["merge"]["max_velocity_dist"]
+    )
+
+
+def _merge_pair(track_a, track_b, config):
+    """Combine two tracks' boxes into one and re-optimize the result.
+
+    If the two tracks share a box at the exact same timestamp (an id switch
+    within one frame -- see _ordered_pair), the earlier track's box for that
+    timestamp is kept and the later one's is dropped.
+    """
+    earlier, later = _ordered_pair(track_a, track_b)
+    merged_id = f"{track_a.track_id}+{track_b.track_id}"
+    merged = Track(track_id=merged_id)
+    for box in earlier.boxes.values():
+        merged.add_box(box)
+    for box in later.boxes.values():
+        if box.timestamp in merged.boxes:
             continue
-    return track_to_merge
+        merged.add_box(box)
+    print(f"Merging tracks {track_a.track_id!r} + {track_b.track_id!r} -> {merged_id!r}; "
+          f"re-optimizing ({len(merged)} boxes)...")
+    optimized = optimize_track(merged, config)
+    optimized.track_id = merged_id  # drop optimize_track's "_opt" suffix
+    return optimized
+
+
+def _best_merge_candidate(track, candidates, config):
+    """Closest (smallest time gap) mergeable track in candidates, or None.
+
+    candidates is an iterable of Track; track itself (by identity) is skipped.
+    """
+    best, best_gap = None, None
+    for candidate in candidates:
+        if candidate is track or not _tracks_mergeable(track, candidate, config):
+            continue
+        earlier, later = _ordered_pair(track, candidate)
+        gap = later.start_timestamp - earlier.end_timestamp
+        if best_gap is None or gap < best_gap:
+            best, best_gap = candidate, gap
+    return best
+
+
+def merge_track(track_to_merge, track_set, config=None):
+    """Merge one track with its closest mergeable candidate from track_set.
+
+    Returns a new, re-optimized Track combining the two if a candidate is
+    found; otherwise returns track_to_merge unchanged.
+    """
+    if config is None:
+        config = load_config()
+    candidate = _best_merge_candidate(track_to_merge, track_set.tracks.values(), config)
+    if candidate is None:
+        return track_to_merge
+    return _merge_pair(track_to_merge, candidate, config)
+
+
+def merge_all_tracks(track_set, config=None):
+    """Repeatedly merge mergeable track fragments in a TrackSet until none remain.
+
+    All input tracks must already be optimized (have a trajectory); see
+    optimize_all_tracks. Each merge re-optimizes the combined track, so newly
+    formed tracks can go on to merge further in later passes.
+    """
+    if config is None:
+        config = load_config()
+    remaining = dict(track_set.tracks)
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        for track_id in list(remaining):
+            track = remaining.get(track_id)
+            if track is None:
+                continue
+            candidate = _best_merge_candidate(track, remaining.values(), config)
+            if candidate is not None:
+                del remaining[track_id]
+                del remaining[candidate.track_id]
+                merged = _merge_pair(track, candidate, config)
+                remaining[merged.track_id] = merged
+                merged_any = True
+                break
+    result = TrackSet()
+    for track in remaining.values():
+        result.add_track(track)
+    return result
