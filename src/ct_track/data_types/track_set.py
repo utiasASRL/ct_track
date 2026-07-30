@@ -126,8 +126,16 @@ class TrackSet:
                 velocities.append(box.velocity[:, 0])
                 lwhs.append(box.lwh)
                 scores.append(box.score)
+        # merged_from is a tuple of track_ids or None; joined with "+" per track
+        # since npz arrays can't hold ragged/nested values (empty string if None
+        # -- "+" is never itself a valid track_id, so it's an unambiguous separator).
+        merged_froms = [
+            "+".join(track.merged_from) if track.merged_from is not None else ""
+            for track in self._tracks.values()
+        ]
         arrays = dict(
             all_track_ids=np.array(list(self._tracks), dtype=str),
+            all_track_merged_from=np.array(merged_froms, dtype=str),
             box_track_id=np.array(track_ids, dtype=str),
             timestamp=np.array(timestamps, dtype=float),
             pose=np.array(poses, dtype=float).reshape(-1, 4, 4),
@@ -154,8 +162,15 @@ class TrackSet:
         """
         with np.load(Path(path)) as data:
             track_set = cls()
-            for track_id in data["all_track_ids"]:
-                track_set.add_track(Track(track_id=str(track_id)))
+            # all_track_merged_from was added after some existing .npz files were
+            # written; treat those older files as having no merges recorded.
+            merged_froms = data["all_track_merged_from"] if "all_track_merged_from" in data else None
+            for i, track_id in enumerate(data["all_track_ids"]):
+                merged_from = str(merged_froms[i]) if merged_froms is not None else ""
+                track_set.add_track(Track(
+                    track_id=str(track_id),
+                    merged_from=tuple(merged_from.split("+")) if merged_from else None,
+                ))
             # Pull each array out of the (compressed) npz once: indexing
             # data[key] inside the loop below would re-decompress that whole
             # array from the archive on every iteration -- O(n^2) instead of

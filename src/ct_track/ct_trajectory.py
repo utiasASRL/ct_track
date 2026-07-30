@@ -258,15 +258,27 @@ def _tracks_mergeable(track_a, track_b, config):
     )
 
 
+def _sort_key(track_id):
+    """Sort key for a track_id: numeric ids sort by value, others fall back to string order."""
+    return (0, int(track_id)) if track_id.isdigit() else (1, track_id)
+
+
 def _merge_pair(track_a, track_b, config):
     """Combine two tracks' boxes into one and re-optimize the result.
 
     If the two tracks share a box at the exact same timestamp (an id switch
     within one frame -- see _ordered_pair), the earlier track's box for that
     timestamp is kept and the later one's is dropped.
+
+    The merged track keeps the lower of the two input ids (rather than
+    stitching both together, e.g. "4001+4002") so ids stay clean in the final
+    output; the full lineage is instead recorded in merged_from, letting
+    tools like visualize_smoothed.py still show a merge's original
+    components without the id itself spelling them out.
     """
     earlier, later = _ordered_pair(track_a, track_b)
-    merged_id = f"{track_a.track_id}+{track_b.track_id}"
+    merged_id = min(track_a.track_id, track_b.track_id, key=_sort_key)
+    components = (track_a.merged_from or (track_a.track_id,)) + (track_b.merged_from or (track_b.track_id,))
     merged = Track(track_id=merged_id)
     for box in earlier.boxes.values():
         merged.add_box(box)
@@ -278,6 +290,7 @@ def _merge_pair(track_a, track_b, config):
           f"re-optimizing ({len(merged)} boxes)...")
     optimized = optimize_track(merged, config)
     optimized.track_id = merged_id  # drop optimize_track's "_opt" suffix
+    optimized.merged_from = components
     return optimized
 
 

@@ -237,7 +237,8 @@ class TestMergeTrack:
         track_set.add_track(far)
 
         merged = merge_track(a, track_set)
-        assert merged.track_id == "a+b"
+        assert merged.track_id == "a"
+        assert merged.merged_from == ("a", "b")
         assert set(merged.boxes) == set(a.boxes) | set(b.boxes)
 
     def test_no_candidate_returns_original(self):
@@ -288,6 +289,10 @@ class TestMergeAllTracks:
         assert len(result) == 1
         (merged,) = result.tracks.values()
         assert set(merged.boxes) == set(a.boxes) | set(b.boxes) | set(c.boxes)
+        # id stays a plain (lowest) input id, not a stitched-together string;
+        # the full lineage still lives in merged_from for tools that need it
+        assert merged.track_id == "a"
+        assert set(merged.merged_from) == {"a", "b", "c"}
 
     def test_unrelated_tracks_stay_separate(self):
         a = make_straight_line_track("a", start_t=0.0, start_x=0.0)

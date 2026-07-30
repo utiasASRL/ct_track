@@ -57,6 +57,16 @@ class TestSaveLoad:
         assert "empty" in loaded.tracks
         assert len(loaded.tracks["empty"]) == 0
 
+    def test_merged_from_round_trips(self, tmp_path):
+        track_set = TrackSet()
+        track_set.add_track(Track(track_id="4001", merged_from=("4001", "4002")))
+        track_set.add_track(Track(track_id="4041"))
+
+        loaded = TrackSet.load(track_set.save(tmp_path / "tracks.npz"))
+
+        assert loaded.tracks["4001"].merged_from == ("4001", "4002")
+        assert loaded.tracks["4041"].merged_from is None
+
     def test_empty_set_round_trips(self, tmp_path):
         loaded = TrackSet.load(TrackSet().save(tmp_path / "empty.npz"))
         assert len(loaded) == 0

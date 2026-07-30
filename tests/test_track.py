@@ -162,6 +162,28 @@ class TestSample:
         assert box.score == pytest.approx(0.6)
 
 
+class TestMergedFrom:
+    def test_defaults_to_none(self):
+        assert Track(track_id="1").merged_from is None
+
+    def test_accepts_tuple(self):
+        track = Track(track_id="1", merged_from=("a", "b"))
+        assert track.merged_from == ("a", "b")
+
+    def test_clearable_with_none(self):
+        track = Track(track_id="1", merged_from=("a", "b"))
+        track.merged_from = None
+        assert track.merged_from is None
+
+    def test_coerces_list_to_tuple(self):
+        track = Track(track_id="1", merged_from=["a", "b"])
+        assert track.merged_from == ("a", "b")
+
+    def test_single_id_rejected(self):
+        with pytest.raises(ValueError, match="merged_from"):
+            Track(track_id="1", merged_from=("a",))
+
+
 class TestTrajectory:
     def test_pysteam_trajectory_accepted(self):
         track = Track(track_id="1")

@@ -18,14 +18,20 @@ class Track:
     track_id: unique string identifier of the track.
     boxes: {timestamp: Box}; insert via add_box.
     trajectory: continuous-time trajectory (any pysteam trajectory), or None.
+    merged_from: tuple of the original (pre-merge) track_ids this track was
+        stitched together from (see ct_trajectory._merge_pair), or None if
+        this track is not the result of a merge. Purely informational -- kept
+        so tools like visualize_smoothed.py can still show a merge's
+        components even though track_id itself no longer spells them out.
 
     All fields are validated on assignment; boxes is exposed as a read-only view.
     """
 
-    def __init__(self, track_id, boxes=None, trajectory=None):
+    def __init__(self, track_id, boxes=None, trajectory=None, merged_from=None):
         self.track_id = track_id
         self.boxes = {} if boxes is None else boxes
         self.trajectory = trajectory
+        self.merged_from = merged_from
 
     @property
     def track_id(self) -> str:
@@ -70,6 +76,22 @@ class Track:
                 f"got {type(value).__name__}"
             )
         self._trajectory = value
+
+    @property
+    def merged_from(self) -> Optional[tuple]:
+        return self._merged_from
+
+    @merged_from.setter
+    def merged_from(self, value: Optional[tuple]):
+        if value is None:
+            self._merged_from = None
+            return
+        ids = tuple(value)
+        if len(ids) < 2 or not all(isinstance(v, str) for v in ids):
+            raise ValueError(
+                f"merged_from must be None or a tuple of 2+ track_id strings, got {value!r}"
+            )
+        self._merged_from = ids
 
     @property
     def start_timestamp(self) -> Optional[float]:

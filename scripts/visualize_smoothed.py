@@ -91,9 +91,12 @@ def _draw_track_boxes(ax, track, color, label):
 class TrackBrowser:
     """A matplotlib window that pages through original-vs-smoothed comparisons, one track id at a time."""
 
-    def __init__(self, track_ids, orig_tracks, smoothed_tracks, merged_tracks,
+    def __init__(self, pages, orig_tracks, smoothed_tracks, merged_tracks,
                  sensor_times, sensor_positions, sensor_yaws):
-        self.track_ids = track_ids
+        # pages: [(track_id, is_merged), ...] -- a merged track can share its
+        # id with one of its own (pre-merge) component ids, so a page needs
+        # both the id and whether it's the merged view to be unambiguous.
+        self.pages = pages
         self.orig_tracks = orig_tracks
         self.smoothed_tracks = smoothed_tracks
         self.merged_tracks = merged_tracks
@@ -134,7 +137,7 @@ class TrackBrowser:
     def _step(self, direction):
         if self._draw_busy:
             return  # a previous switch is still rendering; drop this one instead of queuing it
-        self.idx = (self.idx + direction) % len(self.track_ids)
+        self.idx = (self.idx + direction) % len(self.pages)
         self._draw()
 
     def _on_key(self, event):
@@ -207,14 +210,11 @@ class TrackBrowser:
     def _draw_impl(self):
         ax = self.ax
         ax.clear()
-        track_id = self.track_ids[self.idx]
-        page = f"({self.idx + 1}/{len(self.track_ids)})"
+        track_id, is_merged = self.pages[self.idx]
+        page = f"({self.idx + 1}/{len(self.pages)})"
 
-        # "+" in track_id: merged_tracks holds every final track (merge_all_tracks
-        # passes untouched fragments through unchanged), not just genuine merges --
-        # only ids joined by "+" actually are one.
-        if self.merged_tracks is not None and "+" in track_id and track_id in self.merged_tracks.tracks:
-            self._draw_merged_impl(track_id, page)
+        if is_merged:
+            self._draw_merged_impl(self.merged_tracks.tracks[track_id], page)
             return
 
         orig_track = self.orig_tracks.tracks.get(track_id)
@@ -233,16 +233,16 @@ class TrackBrowser:
 
         self._finish(all_centers, timestamps, f"track {track_id} {page}")
 
-    def _draw_merged_impl(self, track_id, page):
+    def _draw_merged_impl(self, merged_track, page):
         """Draw a merged track's page: each original component track (one
         color each) alongside the final merged track, on top and in black."""
         ax = self.ax
         cmap = plt.get_cmap("tab10")
-        component_ids = track_id.split("+")
+        track_id = merged_track.track_id
 
         all_centers = []
         timestamps = []
-        for i, comp_id in enumerate(component_ids):
+        for i, comp_id in enumerate(merged_track.merged_from):
             comp_track = self.orig_tracks.tracks.get(comp_id)
             if comp_track is None or len(comp_track) == 0:
                 continue
@@ -250,8 +250,7 @@ class TrackBrowser:
             all_centers.append(_draw_track_boxes(ax, comp_track, color, f"{comp_id} (original)"))
             timestamps.extend(box.timestamp for box in comp_track.boxes.values())
 
-        merged_track = self.merged_tracks.tracks.get(track_id)
-        if merged_track is not None and len(merged_track) > 0:
+        if len(merged_track) > 0:
             all_centers.append(_draw_track_boxes(ax, merged_track, "black", "merged"))
             timestamps.extend(box.timestamp for box in merged_track.boxes.values())
 
@@ -310,8 +309,11 @@ def main():
     smoothed_tracks = MCTrackLoader(smoothed_csv, config["sensor_poses"], track_ids=args.tracks).load()
 
     # Merged tracks (see merge_tracks.py / smooth_trajectories.py's merge_tracks
-    # config option) get their own extra browsing page each: original ids in
-    # a merged track's id (e.g. "4001+4002") are its un-merged components.
+    # config option) get their own extra browsing page each: a merged track's
+    # merged_from records its original (pre-merge) component ids. A merged
+    # track's id can coincide with one of its own components' ids (it now
+    # keeps the lower of the two ids it was formed from), so pages are kept
+    # as (track_id, is_merged) pairs rather than bare ids.
     merged_npz = run_dir / "merged_track_set.npz"
     # qcd=False: this browser only draws raw box polylines, never samples a
     # trajectory, so skip rebuilding one for every track (can be slow across
@@ -320,13 +322,12 @@ def main():
     merged_tracks = TrackSet.load(merged_npz, qcd=False) if merged_npz.is_file() else None
     merged_ids = []
     if merged_tracks is not None:
-        for track_id in merged_tracks.tracks:
-            if "+" not in track_id:
+        for track_id, track in merged_tracks.tracks.items():
+            if track.merged_from is None:
                 continue  # merge_all_tracks passes untouched fragments through unchanged
-            components = track_id.split("+")
-            if args.tracks is None or track_id in args.tracks or any(c in args.tracks for c in components):
+            if args.tracks is None or track_id in args.tracks or any(c in args.tracks for c in track.merged_from):
                 merged_ids.append(track_id)
-        merged_ids.sort(key=lambda tid: min(int(c) for c in tid.split("+")))
+        merged_ids.sort(key=lambda tid: min(int(c) for c in merged_tracks.tracks[tid].merged_from))
 
     track_ids = args.tracks
     if track_ids is None:
@@ -334,24 +335,24 @@ def main():
         # the (possibly much larger, e.g. --tracks-restricted-run) original
         # detections CSV.
         track_ids = sorted(set(smoothed_tracks.tracks), key=int)
-    track_ids = track_ids + [tid for tid in merged_ids if tid not in track_ids]
-    if not track_ids:
+    pages = [(tid, False) for tid in track_ids] + [(tid, True) for tid in merged_ids]
+    if not pages:
         raise SystemExit("No tracks found to browse.")
 
     # Load original boxes only for the ids we're actually going to show,
     # rather than the whole (possibly huge, full-sequence) original CSV: the
     # non-merged track ids being browsed, plus every merged track's components.
     needed_original_ids = sorted(
-        {tid for tid in track_ids if "+" not in tid} | {c for tid in merged_ids for c in tid.split("+")}
+        set(track_ids) | {c for tid in merged_ids for c in merged_tracks.tracks[tid].merged_from}
     )
     orig_loader = MCTrackLoader(original_csv, config["sensor_poses"], track_ids=needed_original_ids)
     orig_tracks = orig_loader.load()
 
     sensor_times, sensor_positions, sensor_yaws = _load_sensor_trajectory(orig_loader.load_poses())
-    print(f"Browsing {len(track_ids)} track(s)"
+    print(f"Browsing {len(pages)} track(s)"
           + (f" ({len(merged_ids)} merged)" if merged_ids else "")
           + "; Left/Right to page, q to quit")
-    TrackBrowser(track_ids, orig_tracks, smoothed_tracks, merged_tracks,
+    TrackBrowser(pages, orig_tracks, smoothed_tracks, merged_tracks,
                  sensor_times, sensor_positions, sensor_yaws)
     plt.show()
 
