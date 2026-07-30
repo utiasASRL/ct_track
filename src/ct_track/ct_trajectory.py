@@ -191,7 +191,6 @@ def optimize_track(track, config=None):
         T_b_i.assign(T_ba=Transformation(T_ba=T_i_b).inverse().matrix())
 
     # Build the optimized track from the solved states
-    mean_lwh = track.mean_lwh()
     opt_track = Track(track_id=f"{track.track_id}_opt", trajectory=traj)
     for t, T_b_i, w_ib_inb in states:
         T_i_b = T_b_i.inverse().matrix()
@@ -200,8 +199,8 @@ def optimize_track(track, config=None):
             timestamp=t,
             pose=T_i_b,
             velocity=w_bi_inb,
-            lwh=mean_lwh,
-            score=1.0,
+            lwh=track.mean_lwh(),
+            score=track.mean_score(),
         ))
     return opt_track
 

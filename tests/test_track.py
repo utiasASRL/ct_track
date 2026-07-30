@@ -1,5 +1,9 @@
 import numpy as np
 import pytest
+from pylgmath import Transformation
+from pysteam.evaluable.se3 import SE3StateVar
+from pysteam.evaluable.vspace import VSpaceStateVar
+from pysteam.trajectory import Time
 from pysteam.trajectory.const_vel import Interface as ConstVelInterface
 
 from ct_track import Box, Track
@@ -126,6 +130,36 @@ class TestMeanLwh:
     def test_empty_track_raises(self):
         with pytest.raises(ValueError, match="no boxes"):
             Track(track_id="1").mean_lwh()
+
+
+class TestMeanScore:
+    def test_averages_over_boxes(self):
+        track = Track(track_id="1")
+        track.add_box(make_box(1.0, score=0.4))
+        track.add_box(make_box(2.0, score=0.8))
+        assert track.mean_score() == pytest.approx(0.6)
+
+    def test_empty_track_raises(self):
+        with pytest.raises(ValueError, match="no boxes"):
+            Track(track_id="1").mean_score()
+
+
+class TestSample:
+    def test_returns_mean_score(self):
+        track = Track(track_id="1")
+        track.add_box(make_box(1.0, score=0.4))
+        track.add_box(make_box(2.0, score=0.8))
+        traj = make_trajectory()
+        for t in (1.0, 2.0):
+            T_b_i = Transformation()
+            traj.add_knot(
+                time=Time(secs=t),
+                T_k0=SE3StateVar(T_b_i),
+                w_0k_ink=VSpaceStateVar(np.zeros((6, 1))),
+            )
+        track.trajectory = traj
+        box = track.sample(1.5)
+        assert box.score == pytest.approx(0.6)
 
 
 class TestTrajectory:

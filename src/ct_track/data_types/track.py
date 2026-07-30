@@ -102,10 +102,16 @@ class Track:
                 sums[i] += v
         return tuple(s / n for s in sums)
 
+    def mean_score(self) -> float:
+        """Mean detection score over all boxes in the track."""
+        if not self._boxes:
+            raise ValueError(f"track {self._track_id} has no boxes to average")
+        return sum(box.score for box in self._boxes.values()) / len(self._boxes)
+
     def sample(self, timestamp: float) -> Box:
         """Sample the trajectory at an arbitrary timestamp, returning a Box.
 
-        The returned box uses this track's mean (l, w, h) and a score of 1.0,
+        The returned box uses this track's mean (l, w, h) and mean score,
         since a sampled pose/velocity has no associated detection confidence.
         """
         if self._trajectory is None:
@@ -120,7 +126,7 @@ class Track:
             pose=T_b_i.inverse().matrix(),
             velocity=-w_ib_inb,
             lwh=self.mean_lwh(),
-            score=1.0,
+            score=self.mean_score(),
         )
 
     def rebuild_trajectory(self, qcd) -> None:

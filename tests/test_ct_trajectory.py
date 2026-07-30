@@ -16,6 +16,7 @@ from ct_track.ct_trajectory import (
     load_config,
     merge_all_tracks,
     merge_track,
+    optimize_track,
 )
 
 
@@ -26,13 +27,13 @@ def make_pose(yaw, xyz=(0.0, 0.0, 0.0)):
     return pose
 
 
-def make_box(timestamp, yaw, velocity=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), xyz=(0.0, 0.0, 0.0)):
+def make_box(timestamp, yaw, velocity=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0), xyz=(0.0, 0.0, 0.0), score=0.9):
     return Box(
         timestamp=timestamp,
         pose=make_pose(yaw, xyz),
         velocity=np.array(velocity, dtype=float),
         lwh=(4.5, 1.8, 1.6),
-        score=0.9,
+        score=score,
     )
 
 
@@ -259,6 +260,19 @@ class TestMergeTrack:
 
         merged = merge_track(a, track_set)
         assert set(merged.boxes) == {0.0, 1.0, 2.0}
+
+
+class TestOptimizeTrack:
+    def test_boxes_get_mean_score_not_one(self):
+        track = Track(track_id="1")
+        track.add_box(make_box(0.0, yaw=0.0, velocity=(1.0, 0, 0, 0, 0, 0), xyz=(0, 0, 0), score=0.2))
+        track.add_box(make_box(1.0, yaw=0.0, velocity=(1.0, 0, 0, 0, 0, 0), xyz=(1, 0, 0), score=0.6))
+
+        opt_track = optimize_track(track, load_config())
+
+        assert opt_track.mean_score() == pytest.approx(0.4)
+        for box in opt_track.boxes.values():
+            assert box.score == pytest.approx(0.4)
 
 
 class TestMergeAllTracks:
