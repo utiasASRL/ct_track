@@ -104,8 +104,65 @@ def _shift_pose(pose, offset):
     return shifted
 
 
-def optimize_track(track, config=None):
-    """Optimize one track; returns a new '<id>_opt' Track with its trajectory."""
+def _refined_score(track, fitted_poses, config):
+    """Refine a track's detection score by how well its boxes fit its trajectory.
+
+    A real rigid object moves smoothly, so its boxes sit close to the fitted
+    trajectory; clutter and badly localized boxes do not. Each residual becomes
+    a z-score against the pose measurement noise, goes through the solver's own
+    Cauchy penalty, and is compared against `break_even`, so fitting better
+    than the noise model expects raises the score and fitting worse lowers it:
+
+        e^2 = (dxy / sigma_xy)^2 + (dyaw / sigma_yaw)^2
+        L   = log(1 + e^2 / cauchy_k^2)
+        logit(score_i) = logit(score) + weight * (L_break_even - L_i)
+
+    Log-odds keeps the result inside (0, 1) and scales the adjustment by the
+    room the score has left. dyaw is folded modulo pi since a box is symmetric
+    under a pi rotation about its own z-axis. Returns one score for the whole
+    track, the mean of its per-box refined scores.
+    """
+    settings = config.get("score_refine") or {}
+    score = track.mean_score()
+    if not settings.get("enabled", False) or len(fitted_poses) < settings["min_boxes"]:
+        return score
+
+    sigma_xy = np.sqrt(config["pose_noise"][0])
+    sigma_yaw = np.sqrt(config["pose_noise"][5])
+    k_squared = config["cauchy_k"] ** 2
+
+    penalties = []
+    for t, T_i_b_fit in fitted_poses.items():
+        T_i_b_meas = track.boxes[t].pose
+        dxy = float(np.linalg.norm(T_i_b_meas[:2, 3] - T_i_b_fit[:2, 3]))
+        # Heading about the world z-axis, i.e. yaw seen from above, read off
+        # the rotation block rather than via se3op.tran2vec, whose z-component
+        # is an axis-angle coordinate that mixes in roll and pitch. These
+        # poses carry both, so the two disagree.
+        yaw_meas = np.arctan2(T_i_b_meas[1, 0], T_i_b_meas[0, 0])
+        yaw_fit = np.arctan2(T_i_b_fit[1, 0], T_i_b_fit[0, 0])
+        dyaw = abs(_wrap(yaw_meas - yaw_fit))
+        dyaw = min(dyaw, np.pi - dyaw)
+        penalties.append(
+            np.log(1.0 + ((dxy / sigma_xy) ** 2 + (dyaw / sigma_yaw) ** 2) / k_squared)
+        )
+
+    break_even = np.log(1.0 + settings["break_even"] / k_squared)
+    # Clamped only to keep logit finite at a score of exactly 0 or 1.
+    clamped = min(max(score, 1e-4), 1.0 - 1e-4)
+    logit = np.log(clamped / (1.0 - clamped))
+    adjusted = logit + settings["weight"] * (break_even - np.asarray(penalties))
+    return float(np.mean(1.0 / (1.0 + np.exp(-adjusted))))
+
+
+def optimize_track(track, config=None, refine_score=True):
+    """Optimize one track; returns a new '<id>_opt' Track with its trajectory.
+
+    refine_score: whether the fit may adjust the output score (see
+    _refined_score); has no effect unless score_refine.enabled is set. Pass
+    False during the optimize trajectory after merging tracks so that
+    adjustment is not applied to them a second time.
+    """
     if config is None:
         config = load_config()
 
@@ -191,16 +248,18 @@ def optimize_track(track, config=None):
         T_b_i.assign(T_ba=Transformation(T_ba=T_i_b).inverse().matrix())
 
     # Build the optimized track from the solved states
+    fitted_poses = {t: T_b_i.inverse().matrix() for t, T_b_i, _ in states}
+    score = _refined_score(track, fitted_poses, config) if refine_score else track.mean_score()
+
     opt_track = Track(track_id=f"{track.track_id}_opt", trajectory=traj)
-    for t, T_b_i, w_ib_inb in states:
-        T_i_b = T_b_i.inverse().matrix()
+    for t, _, w_ib_inb in states:
         w_bi_inb = -w_ib_inb
         opt_track.add_box(Box(
             timestamp=t,
-            pose=T_i_b,
+            pose=fitted_poses[t],
             velocity=w_bi_inb,
             lwh=track.mean_lwh(),
-            score=track.mean_score(),
+            score=score,
         ))
     return opt_track
 
@@ -276,7 +335,9 @@ def _merge_pair(track_a, track_b, config):
         merged.add_box(box)
     print(f"Merging tracks {track_a.track_id!r} + {track_b.track_id!r} -> {merged_id!r}; "
           f"re-optimizing ({len(merged)} boxes)...")
-    optimized = optimize_track(merged, config)
+    # These boxes are already refined, so the merged track inherits the mean
+    # of its fragments' scores rather than a second adjustment.
+    optimized = optimize_track(merged, config, refine_score=False)
     optimized.track_id = merged_id  # drop optimize_track's "_opt" suffix
     return optimized
 
