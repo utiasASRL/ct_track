@@ -10,6 +10,7 @@ from ct_track import Box, Track, TrackSet
 from ct_track.ct_trajectory import (
     _box_distance,
     _disambiguated_states,
+    _merge_pair,
     _ordered_pair,
     _tracks_mergeable,
     _wrap,
@@ -298,3 +299,110 @@ class TestMergeAllTracks:
 
         result = merge_all_tracks(track_set)
         assert set(result.tracks) == {"a", "far"}
+
+
+def make_fit_track(track_id, n_boxes=12, score=0.5, jitter=0.0, speed=1.0,
+                   start_t=0.0, start_x=0.0, seed=0):
+    """A constant-velocity track, optionally with position noise on each box.
+
+    `jitter` is the standard deviation [m] of independent noise added to every
+    box's x/y. It is what score refinement reacts to: with no jitter the boxes
+    sit almost exactly on the trajectory the solver fits them, and with a lot
+    of it they do not.
+    """
+    rng = np.random.default_rng(seed)
+    track = Track(track_id=track_id)
+    for i in range(n_boxes):
+        t = start_t + i
+        xyz = (start_x + speed * i + jitter * rng.standard_normal(),
+               jitter * rng.standard_normal(), 0.0)
+        track.add_box(make_box(t, yaw=0.0, velocity=(speed, 0, 0, 0, 0, 0),
+                               xyz=xyz, score=score))
+    return track
+
+
+class TestScoreRefinement:
+    """score_refine adjusts a track's score by how well its boxes fit the
+    trajectory solved for them (see ct_trajectory._refined_score)."""
+
+    def test_absent_config_block_keeps_previous_behaviour(self):
+        config = load_config()
+        del config["score_refine"]
+        opt_track = optimize_track(make_fit_track("1", score=0.5), config)
+        assert opt_track.mean_score() == pytest.approx(0.5)
+
+    def test_disabled_keeps_input_score(self):
+        config = load_config()
+        config["score_refine"]["enabled"] = False
+        opt_track = optimize_track(make_fit_track("1", score=0.5), config)
+        assert opt_track.mean_score() == pytest.approx(0.5)
+
+    def test_refine_score_argument_overrides_an_enabled_config(self):
+        config = load_config()
+        config["score_refine"]["enabled"] = True
+        opt_track = optimize_track(make_fit_track("1", score=0.5), config, refine_score=False)
+        assert opt_track.mean_score() == pytest.approx(0.5)
+
+    def test_track_shorter_than_min_boxes_keeps_input_score(self):
+        config = load_config()
+        min_boxes = config["score_refine"]["min_boxes"]
+        short = optimize_track(make_fit_track("1", n_boxes=min_boxes - 1, score=0.5), config)
+        long = optimize_track(make_fit_track("2", n_boxes=min_boxes, score=0.5), config)
+        assert short.mean_score() == pytest.approx(0.5)
+        assert long.mean_score() != pytest.approx(0.5)
+
+    def test_well_fit_track_is_promoted(self):
+        # Boxes exactly on a constant-velocity line fit better than pose_noise
+        # declares, which is evidence for the track.
+        opt_track = optimize_track(make_fit_track("1", jitter=0.0, score=0.5), load_config())
+        assert opt_track.mean_score() > 0.5
+
+    def test_poorly_fit_track_is_demoted(self):
+        # Boxes scattered well beyond the declared measurement noise.
+        opt_track = optimize_track(make_fit_track("1", jitter=2.0, score=0.5), load_config())
+        assert opt_track.mean_score() < 0.5
+
+    def test_a_better_fit_scores_higher_than_a_worse_one(self):
+        config = load_config()
+        clean = optimize_track(make_fit_track("1", jitter=0.0, score=0.5), config)
+        noisy = optimize_track(make_fit_track("2", jitter=1.0, score=0.5), config)
+        assert clean.mean_score() > noisy.mean_score()
+
+    def test_score_stays_in_the_unit_interval(self):
+        config = load_config()
+        for score in (0.0, 1.0):
+            for jitter in (0.0, 5.0):
+                opt_track = optimize_track(
+                    make_fit_track("1", jitter=jitter, score=score), config)
+                assert 0.0 <= opt_track.mean_score() <= 1.0
+
+    def test_every_box_carries_the_same_refined_score(self):
+        opt_track = optimize_track(make_fit_track("1", jitter=0.5), load_config())
+        scores = {box.score for box in opt_track.boxes.values()}
+        assert len(scores) == 1
+
+    def test_refinement_does_not_move_boxes(self):
+        # Refinement only reads the fit, so the geometry must be untouched.
+        config = load_config()
+        off = dict(config, score_refine=dict(config["score_refine"], enabled=False))
+        track = make_fit_track("1", jitter=0.5)
+        refined = optimize_track(track, config)
+        plain = optimize_track(track, off)
+
+        assert set(refined.boxes) == set(plain.boxes)
+        for t, box in refined.boxes.items():
+            assert np.array_equal(box.pose, plain.boxes[t].pose)
+            assert np.array_equal(box.velocity, plain.boxes[t].velocity)
+
+    def test_merging_does_not_reapply_refinement(self):
+        # _merge_pair's input boxes were already refined against their own
+        # fits; the merged track must inherit their box-count-weighted mean
+        # rather than pick up a second adjustment.
+        config = load_config()
+        a = optimize_track(make_fit_track("a", n_boxes=12, jitter=0.3, seed=1), config)
+        b = optimize_track(make_fit_track("b", n_boxes=12, jitter=0.3, seed=2,
+                                          start_t=20.0, start_x=20.0), config)
+        merged = _merge_pair(a, b, config)
+
+        expected = (a.mean_score() * len(a) + b.mean_score() * len(b)) / (len(a) + len(b))
+        assert merged.mean_score() == pytest.approx(expected)

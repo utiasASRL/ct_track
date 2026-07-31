@@ -35,6 +35,9 @@ SOLVERS = {
 # Rotation by pi about the box z-axis, used to flip an ambiguous heading.
 _ROT_Z_PI = np.diag([-1.0, -1.0, 1.0, 1.0])
 
+# Keeps logit() finite for a score of exactly 0 or 1 (see _refined_score).
+_SCORE_EPS = 1e-4
+
 
 def load_config(path=DEFAULT_CONFIG_PATH):
     with open(path) as f:
@@ -104,8 +107,83 @@ def _shift_pose(pose, offset):
     return shifted
 
 
-def optimize_track(track, config=None):
-    """Optimize one track; returns a new '<id>_opt' Track with its trajectory."""
+def _world_yaw(pose):
+    """Heading of a pose about the world z-axis, i.e. its yaw seen from above.
+
+    Taken from the rotation block directly rather than via se3op.tran2vec,
+    whose z-component is an axis-angle coordinate that mixes in roll and
+    pitch. Boxes here are placed by a sensor pose carrying real roll/pitch, so
+    the two disagree; the projected heading is the one a bird's-eye box
+    actually points along.
+    """
+    return float(np.arctan2(pose[1, 0], pose[0, 0]))
+
+
+def _refined_score(track, fitted_poses, config):
+    """Refine a track's detection score by how well its boxes fit its trajectory.
+
+    The fit is a second opinion the tracker's own score does not have. A real
+    rigid object moves smoothly, so its per-frame boxes sit close to the
+    fitted continuous-time trajectory; a track stitched out of clutter, or one
+    whose boxes are poorly localized, does not. Each box's residual against
+    the fit is whitened by the pose measurement noise and pushed through the
+    same Cauchy penalty the solver itself uses,
+
+        e^2 = (dxy / sigma_xy)^2 + (dyaw / sigma_yaw)^2
+        L   = log(1 + e^2 / cauchy_k^2)
+
+    and compared against `break_even`, the penalty the noise model expects of
+    a box that is exactly as good as declared. Fitting better than that is
+    evidence for the track and raises its score, fitting worse lowers it:
+
+        logit(score_i) = logit(score) + weight * (L_break_even - L_i)
+
+    Working in log-odds keeps the result inside (0, 1) with no clipping and
+    scales the adjustment by how much room the score has left, so a confident
+    track needs far stronger evidence to be talked down than a marginal one.
+
+    dyaw is folded modulo pi: a rectangular box fit is symmetric under a pi
+    rotation about its own z-axis, so a heading disagreeing by pi describes
+    the same box and must not be charged as a large error.
+
+    Returns a single score for the whole track -- the mean of its per-box
+    refined scores -- since Box scores are per-track everywhere else here.
+    """
+    settings = config.get("score_refine") or {}
+    score = track.mean_score()
+    if not settings.get("enabled", False) or len(fitted_poses) < settings["min_boxes"]:
+        return score
+
+    sigma_xy = np.sqrt(config["pose_noise"][0])
+    sigma_yaw = np.sqrt(config["pose_noise"][5])
+    k_squared = config["cauchy_k"] ** 2
+
+    penalties = []
+    for t, T_i_b_fit in fitted_poses.items():
+        T_i_b_meas = track.boxes[t].pose
+        dxy = float(np.linalg.norm(T_i_b_meas[:2, 3] - T_i_b_fit[:2, 3]))
+        dyaw = abs(_wrap(_world_yaw(T_i_b_meas) - _world_yaw(T_i_b_fit)))
+        dyaw = min(dyaw, np.pi - dyaw)
+        penalties.append(
+            np.log(1.0 + ((dxy / sigma_xy) ** 2 + (dyaw / sigma_yaw) ** 2) / k_squared)
+        )
+
+    break_even = np.log(1.0 + settings["break_even"] / k_squared)
+    # Clamped only to keep logit finite at a score of exactly 0 or 1.
+    clamped = min(max(score, _SCORE_EPS), 1.0 - _SCORE_EPS)
+    logit = np.log(clamped / (1.0 - clamped))
+    adjusted = logit + settings["weight"] * (break_even - np.asarray(penalties))
+    return float(np.mean(1.0 / (1.0 + np.exp(-adjusted))))
+
+
+def optimize_track(track, config=None, refine_score=True):
+    """Optimize one track; returns a new '<id>_opt' Track with its trajectory.
+
+    refine_score: whether the fit may adjust the output score (see
+    _refined_score); has no effect unless score_refine.enabled is set. Pass
+    False to re-optimize boxes whose scores were already refined, so the
+    adjustment is not applied to them a second time.
+    """
     if config is None:
         config = load_config()
 
@@ -191,16 +269,18 @@ def optimize_track(track, config=None):
         T_b_i.assign(T_ba=Transformation(T_ba=T_i_b).inverse().matrix())
 
     # Build the optimized track from the solved states
+    fitted_poses = {t: T_b_i.inverse().matrix() for t, T_b_i, _ in states}
+    score = _refined_score(track, fitted_poses, config) if refine_score else track.mean_score()
+
     opt_track = Track(track_id=f"{track.track_id}_opt", trajectory=traj)
-    for t, T_b_i, w_ib_inb in states:
-        T_i_b = T_b_i.inverse().matrix()
+    for t, _, w_ib_inb in states:
         w_bi_inb = -w_ib_inb
         opt_track.add_box(Box(
             timestamp=t,
-            pose=T_i_b,
+            pose=fitted_poses[t],
             velocity=w_bi_inb,
             lwh=track.mean_lwh(),
-            score=track.mean_score(),
+            score=score,
         ))
     return opt_track
 
@@ -276,7 +356,11 @@ def _merge_pair(track_a, track_b, config):
         merged.add_box(box)
     print(f"Merging tracks {track_a.track_id!r} + {track_b.track_id!r} -> {merged_id!r}; "
           f"re-optimizing ({len(merged)} boxes)...")
-    optimized = optimize_track(merged, config)
+    # The boxes being merged come from already-optimized tracks, so their
+    # scores have already been refined against their own fits; refining again
+    # here would compound the adjustment once per merge. The merged track
+    # instead inherits the box-count-weighted mean of its fragments' scores.
+    optimized = optimize_track(merged, config, refine_score=False)
     optimized.track_id = merged_id  # drop optimize_track's "_opt" suffix
     return optimized
 
