@@ -3,7 +3,7 @@ import os
 
 import numpy as np
 import yaml
-from pylgmath import Transformation, se3op
+from pylgmath import Transformation, se3op, so3op
 from pysteam.evaluable import vspace as vspaceev
 from pysteam.evaluable.se3 import SE3StateVar, se3_error
 from pysteam.evaluable.vspace import VSpaceStateVar
@@ -104,10 +104,11 @@ def _shift_pose(pose, offset):
     return shifted
 
 
-def _refined_score(track, fitted_poses, config):
-    """Refine a track's detection score by how well its boxes fit its trajectory.
+def _refined_score(track, smoothed_poses, config):
+    """Refine a track's detection score by how well its boxes fit its smoothed
+    trajectory.
 
-    A real rigid object moves smoothly, so its boxes sit close to the fitted
+    A real rigid object moves smoothly, so its boxes sit close to the smoothed
     trajectory; clutter and badly localized boxes do not. Each residual becomes
     a z-score against the pose measurement noise, goes through the solver's own
     Cauchy penalty, and is compared against `break_even`, so fitting better
@@ -124,7 +125,7 @@ def _refined_score(track, fitted_poses, config):
     """
     settings = config.get("score_refine") or {}
     score = track.mean_score()
-    if not settings.get("enabled", False) or len(fitted_poses) < settings["min_boxes"]:
+    if not settings.get("enabled", False) or len(smoothed_poses) < settings["min_boxes"]:
         return score
 
     sigma_xy = np.sqrt(config["pose_noise"][0])
@@ -132,16 +133,13 @@ def _refined_score(track, fitted_poses, config):
     k_squared = config["cauchy_k"] ** 2
 
     penalties = []
-    for t, T_i_b_fit in fitted_poses.items():
+    for t, T_i_b_smooth in smoothed_poses.items():
         T_i_b_meas = track.boxes[t].pose
-        dxy = float(np.linalg.norm(T_i_b_meas[:2, 3] - T_i_b_fit[:2, 3]))
-        # Heading about the world z-axis, i.e. yaw seen from above, read off
-        # the rotation block rather than via se3op.tran2vec, whose z-component
-        # is an axis-angle coordinate that mixes in roll and pitch. These
-        # poses carry both, so the two disagree.
-        yaw_meas = np.arctan2(T_i_b_meas[1, 0], T_i_b_meas[0, 0])
-        yaw_fit = np.arctan2(T_i_b_fit[1, 0], T_i_b_fit[0, 0])
-        dyaw = abs(_wrap(yaw_meas - yaw_fit))
+        dxy = float(np.linalg.norm(T_i_b_meas[:2, 3] - T_i_b_smooth[:2, 3]))
+        # Yaw between the two boxes on SO(3); rot2vec needs no wrapping.
+        # Folded modulo pi, since a box rotated by pi is the same box.
+        C_meas_smooth = T_i_b_meas[:3, :3].transpose() @ T_i_b_smooth[:3, :3]
+        dyaw = abs(float(so3op.rot2vec(C_meas_smooth)[2, 0]))
         dyaw = min(dyaw, np.pi - dyaw)
         penalties.append(
             np.log(1.0 + ((dxy / sigma_xy) ** 2 + (dyaw / sigma_yaw) ** 2) / k_squared)
@@ -158,7 +156,7 @@ def _refined_score(track, fitted_poses, config):
 def optimize_track(track, config=None, refine_score=True):
     """Optimize one track; returns a new '<id>_opt' Track with its trajectory.
 
-    refine_score: whether the fit may adjust the output score (see
+    refine_score: whether the smoothed trajectory may adjust the output score (see
     _refined_score); has no effect unless score_refine.enabled is set. Pass
     False during the optimize trajectory after merging tracks so that
     adjustment is not applied to them a second time.
@@ -248,15 +246,15 @@ def optimize_track(track, config=None, refine_score=True):
         T_b_i.assign(T_ba=Transformation(T_ba=T_i_b).inverse().matrix())
 
     # Build the optimized track from the solved states
-    fitted_poses = {t: T_b_i.inverse().matrix() for t, T_b_i, _ in states}
-    score = _refined_score(track, fitted_poses, config) if refine_score else track.mean_score()
+    smoothed_poses = {t: T_b_i.inverse().matrix() for t, T_b_i, _ in states}
+    score = _refined_score(track, smoothed_poses, config) if refine_score else track.mean_score()
 
     opt_track = Track(track_id=f"{track.track_id}_opt", trajectory=traj)
     for t, _, w_ib_inb in states:
         w_bi_inb = -w_ib_inb
         opt_track.add_box(Box(
             timestamp=t,
-            pose=fitted_poses[t],
+            pose=smoothed_poses[t],
             velocity=w_bi_inb,
             lwh=track.mean_lwh(),
             score=score,
