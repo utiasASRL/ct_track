@@ -103,7 +103,7 @@ class MCTrackLoader(BoxLoader):
                 if any(value is None or value == "" for value in row.values()):
                     warnings.warn(f"{self.csv_path}:{line_num}: skipping incomplete row")
                     continue
-                if float(row["score"]) < self.config["min_score"]:
+                if float(row["score"]) < self.config["min_load_score"]:
                     continue
                 track_id = str(int(row["track_id"]))
                 if self.track_ids is not None and track_id not in self.track_ids:

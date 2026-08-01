@@ -49,7 +49,7 @@ from script_config import DEFAULT_CONFIG_PATH, load_script_config
 
 from ct_track import MCTrackLoader, TrackSet
 from ct_track.ct_trajectory import DEFAULT_CONFIG_PATH as OPT_DEFAULT_CONFIG_PATH
-from ct_track.ct_trajectory import load_config, merge_all_tracks, optimize_track
+from ct_track.ct_trajectory import drop_low_scores, load_config, merge_all_tracks, optimize_track
 
 
 def _smooth_track(args):
@@ -197,6 +197,10 @@ def main():
         print(f"\nInterrupted; {len(smoothed)}/{len(all_tracks)} tracks checkpointed so far in "
               f"{tracks_dir}. Rerun to resume.")
         raise
+
+    refine = opt_config.get("refine_score") or {}
+    if refine.get("enabled"):
+        smoothed = drop_low_scores(smoothed, refine["min_refined_score"])
 
     out_path = run_dir / f"SMOOTHED_{config['detections_csv'].name}"
     loader.save(smoothed, out_path)

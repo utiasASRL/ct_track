@@ -12,11 +12,12 @@ cauchy_k: 0.5
 
 # Refinement of the input detection score using how well a track fits its own
 # smoothed trajectory (see ct_trajectory._refined_score).
-score_refine:
+refine_score:
   enabled: true
   weight: 0.5      # how far the smoothed trajectory may move the input score, in log-odds
   break_even: 1.0  # sum of squared residual z-scores that leaves the score unchanged
   min_boxes: 10    # tracks shorter than this keep their input score unrefined
+  min_refined_score: 0.8  # tracks below this are dropped once refinement is done
 
 solver:
   type: lev_marq  # one of: gauss_newton, dogleg, lev_marq

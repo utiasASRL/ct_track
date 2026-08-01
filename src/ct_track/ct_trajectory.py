@@ -52,6 +52,15 @@ def optimize_all_tracks(track_set, config=None):
     return result
 
 
+def drop_low_scores(track_set, min_score):
+    """Return a TrackSet without the tracks scoring below min_score."""
+    result = TrackSet()
+    for track in track_set.tracks.values():
+        if track.mean_score() >= min_score:
+            result.add_track(track)
+    return result
+
+
 def _wrap(angle):
     """Wrap an angle to [-pi, pi)."""
     return (angle + np.pi) % (2 * np.pi) - np.pi
@@ -123,7 +132,7 @@ def _refined_score(track, smoothed_poses, config):
     under a pi rotation about its own z-axis. Returns one score for the whole
     track, the mean of its per-box refined scores.
     """
-    settings = config.get("score_refine") or {}
+    settings = config.get("refine_score") or {}
     score = track.mean_score()
     if not settings.get("enabled", False) or len(smoothed_poses) < settings["min_boxes"]:
         return score
@@ -157,7 +166,7 @@ def optimize_track(track, config=None, refine_score=True):
     """Optimize one track; returns a new '<id>_opt' Track with its trajectory.
 
     refine_score: whether the smoothed trajectory may adjust the output score (see
-    _refined_score); has no effect unless score_refine.enabled is set. Pass
+    _refined_score); has no effect unless refine_score.enabled is set. Pass
     False during the optimize trajectory after merging tracks so that
     adjustment is not applied to them a second time.
     """

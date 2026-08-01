@@ -6,5 +6,5 @@ min_speed: 0.2
 max_side_speed: 0.5
 # Forward speeds above this magnitude [m/s] are trusted to disambiguate heading.
 heading_speed: 0.5
-# Minimum score to add a box as a measurement
-min_score: 0.8
+# Minimum score to add a box as a measurement; lower it (~0.5) when using refine_score
+min_load_score: 0.8
