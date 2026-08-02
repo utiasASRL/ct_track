@@ -10,6 +10,7 @@ from ct_track import Box, Track, TrackSet
 from ct_track.ct_trajectory import (
     _box_distance,
     _disambiguated_states,
+    drop_low_scores,
     _merge_pair,
     _ordered_pair,
     _tracks_mergeable,
@@ -327,30 +328,30 @@ def make_fit_track(track_id, n_boxes=12, score=0.5, jitter=0.0, speed=1.0,
 
 
 class TestScoreRefinement:
-    """score_refine adjusts a track's score by how well its boxes fit the
+    """refine_score adjusts a track's score by how well its boxes fit the
     trajectory solved for them (see ct_trajectory._refined_score)."""
 
     def test_absent_config_block_keeps_previous_behaviour(self):
         config = load_config()
-        del config["score_refine"]
+        del config["refine_score"]
         opt_track = optimize_track(make_fit_track("1", score=0.5), config)
         assert opt_track.mean_score() == pytest.approx(0.5)
 
     def test_disabled_keeps_input_score(self):
         config = load_config()
-        config["score_refine"]["enabled"] = False
+        config["refine_score"]["enabled"] = False
         opt_track = optimize_track(make_fit_track("1", score=0.5), config)
         assert opt_track.mean_score() == pytest.approx(0.5)
 
     def test_refine_score_argument_overrides_an_enabled_config(self):
         config = load_config()
-        config["score_refine"]["enabled"] = True
+        config["refine_score"]["enabled"] = True
         opt_track = optimize_track(make_fit_track("1", score=0.5), config, refine_score=False)
         assert opt_track.mean_score() == pytest.approx(0.5)
 
     def test_track_shorter_than_min_boxes_keeps_input_score(self):
         config = load_config()
-        min_boxes = config["score_refine"]["min_boxes"]
+        min_boxes = config["refine_score"]["min_boxes"]
         short = optimize_track(make_fit_track("1", n_boxes=min_boxes - 1, score=0.5), config)
         long = optimize_track(make_fit_track("2", n_boxes=min_boxes, score=0.5), config)
         assert short.mean_score() == pytest.approx(0.5)
@@ -389,7 +390,7 @@ class TestScoreRefinement:
     def test_refinement_does_not_move_boxes(self):
         # Refinement only reads the fit, so the geometry must be untouched.
         config = load_config()
-        off = dict(config, score_refine=dict(config["score_refine"], enabled=False))
+        off = dict(config, refine_score=dict(config["refine_score"], enabled=False))
         track = make_fit_track("1", jitter=0.5)
         refined = optimize_track(track, config)
         plain = optimize_track(track, off)
@@ -411,3 +412,24 @@ class TestScoreRefinement:
 
         expected = (a.mean_score() * len(a) + b.mean_score() * len(b)) / (len(a) + len(b))
         assert merged.mean_score() == pytest.approx(expected)
+
+
+class TestDropLowScores:
+    """The final cut, applied once refinement has settled every score."""
+
+    def test_keeps_only_tracks_at_or_above_the_cutoff(self):
+        track_set = TrackSet()
+        for name, score in (("low", 0.4), ("edge", 0.8), ("high", 0.95)):
+            track = Track(track_id=name)
+            track.add_box(make_box(0.0, yaw=0.0, score=score))
+            track_set.add_track(track)
+
+        assert set(drop_low_scores(track_set, 0.8).tracks) == {"edge", "high"}
+
+    def test_empty_result_is_allowed(self):
+        track_set = TrackSet()
+        track = Track(track_id="low")
+        track.add_box(make_box(0.0, yaw=0.0, score=0.1))
+        track_set.add_track(track)
+
+        assert len(drop_low_scores(track_set, 0.8)) == 0
