@@ -1,5 +1,7 @@
 """Continuous-time trajectory optimization over Track objects."""
+import bisect
 import os
+from collections import deque
 
 import numpy as np
 import yaml
@@ -310,6 +312,45 @@ def _best_merge_candidate(track, candidates, config):
     return best
 
 
+_MIN_ID = ""  # track_id is always non-empty, so this sorts before every real id
+_MAX_ID = "￿"  # sorts after every realistic track_id
+
+
+def _windowed_ids(sorted_pairs, lo_ts, hi_ts):
+    """track_ids from a [(timestamp, track_id), ...] list (sorted by timestamp)
+    with lo_ts <= timestamp <= hi_ts, found by binary search instead of a scan.
+    """
+    lo = bisect.bisect_left(sorted_pairs, (lo_ts, _MIN_ID))
+    hi = bisect.bisect_right(sorted_pairs, (hi_ts, _MAX_ID))
+    return (track_id for _, track_id in sorted_pairs[lo:hi])
+
+
+def _remove_sorted(sorted_pairs, timestamp, track_id):
+    """Remove the (timestamp, track_id) entry from a list kept sorted by timestamp."""
+    idx = bisect.bisect_left(sorted_pairs, (timestamp, track_id))
+    del sorted_pairs[idx]
+
+
+def _nearby_candidates(track, remaining, starts, ends, max_gap):
+    """Tracks in `remaining` close enough in time to `track` to possibly merge with it.
+
+    _tracks_mergeable rejects any pair whose time gap exceeds max_gap
+    regardless of pose, so the only tracks worth checking are those starting
+    shortly after `track` ends, or ending shortly before `track` starts --
+    found via binary search on `starts`/`ends` rather than scanning every
+    remaining track.
+    """
+    later_ids = _windowed_ids(starts, track.end_timestamp, track.end_timestamp + max_gap)
+    earlier_ids = _windowed_ids(ends, track.start_timestamp - max_gap, track.start_timestamp)
+    seen = set()
+    for track_id in later_ids:
+        seen.add(track_id)
+    for track_id in earlier_ids:
+        seen.add(track_id)
+    seen.discard(track.track_id)
+    return (remaining[track_id] for track_id in seen)
+
+
 def merge_track(track_to_merge, track_set, config=None):
     """Merge one track with its closest mergeable candidate from track_set.
 
@@ -330,25 +371,46 @@ def merge_all_tracks(track_set, config=None):
     All input tracks must already be optimized (have a trajectory); see
     optimize_all_tracks. Each merge re-optimizes the combined track, so newly
     formed tracks can go on to merge further in later passes.
+
+    Candidates are narrowed to nearby tracks via _nearby_candidates rather than
+    scanning the full remaining set, and only newly merged tracks are
+    re-queued for a fresh check (see _best_merge_candidate) instead of
+    restarting a full pass after every merge -- both are what keep this
+    roughly O(n log n) instead of O(n^3) on large track sets. Since
+    _tracks_mergeable is symmetric, a pair only needs one of its two tracks to
+    be (re-)queued for the merge to be found; every original track starts in
+    the queue, and every merge queues the track it produced, so no mergeable
+    pair is ever missed.
     """
     if config is None:
         config = load_config()
+    max_gap = config["merge"]["max_time_gap"]
     remaining = dict(track_set.tracks)
-    merged_any = True
-    while merged_any:
-        merged_any = False
-        for track_id in list(remaining):
-            track = remaining.get(track_id)
-            if track is None:
-                continue
-            candidate = _best_merge_candidate(track, remaining.values(), config)
-            if candidate is not None:
-                del remaining[track_id]
-                del remaining[candidate.track_id]
-                merged = _merge_pair(track, candidate, config)
-                remaining[merged.track_id] = merged
-                merged_any = True
-                break
+    starts = sorted((track.start_timestamp, track.track_id) for track in remaining.values())
+    ends = sorted((track.end_timestamp, track.track_id) for track in remaining.values())
+    queue = deque(remaining)
+
+    while queue:
+        track_id = queue.popleft()
+        track = remaining.get(track_id)
+        if track is None:
+            continue
+        candidate = _best_merge_candidate(
+            track, _nearby_candidates(track, remaining, starts, ends, max_gap), config
+        )
+        if candidate is None:
+            continue
+        for merging in (track, candidate):
+            _remove_sorted(starts, merging.start_timestamp, merging.track_id)
+            _remove_sorted(ends, merging.end_timestamp, merging.track_id)
+        del remaining[track.track_id]
+        del remaining[candidate.track_id]
+        merged = _merge_pair(track, candidate, config)
+        remaining[merged.track_id] = merged
+        bisect.insort(starts, (merged.start_timestamp, merged.track_id))
+        bisect.insort(ends, (merged.end_timestamp, merged.track_id))
+        queue.append(merged.track_id)
+
     result = TrackSet()
     for track in remaining.values():
         result.add_track(track)
