@@ -266,3 +266,15 @@ Two scripts drive this:
   [Interfacing with the data structs](#interfacing-with-the-data-structs)) rather than re-running
   the solver, since a track's boxes *are* its trajectory's knots (see
   [scripts/merge_tracks.py](#scriptsmerge_trackspy)).
+
+## TODO
+
+- `ct_trajectory._disambiguated_states`'s +/- pi heading resolution is a heuristic (a slowly-
+  adapting reference heading, see the function's docstring) tuned to survive both brief bad-fit
+  frames and genuine fast turns on the tracks tested so far. It has no principled way to tell a
+  short run of bad detections from the start of a real turn, and can still be fooled by either a
+  longer run of bad frames or a very fast/sharp real turn. Worth replacing with something less
+  heuristic, e.g. disambiguating against an independent, non-orientation signal (motion direction
+  from consecutive box-center deltas, which isn't subject to the same +/- pi box-fit ambiguity) or
+  folding the ambiguity directly into the optimizer as a discrete choice rather than resolving it
+  upfront. Alternatively, maybe can entirely discard detections for which a heading changes too sharply.

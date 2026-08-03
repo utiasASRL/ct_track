@@ -68,9 +68,13 @@ def _wrap(angle):
     return (angle + np.pi) % (2 * np.pi) - np.pi
 
 
+_DISAMBIGUATION_REF_GAIN = 0.5
+
+
 def _disambiguated_states(track):
     """Yield (timestamp, T_i_b, velocity) per box, with +/- pi heading
-    ambiguity resolved sequentially against each previous frame.
+    ambiguity resolved sequentially against a slowly-adapting reference
+    heading.
 
     A box's yaw is only known up to +/- pi (a rectangular box fit is
     symmetric under a pi rotation about its own z-axis) -- a per-frame
@@ -78,12 +82,29 @@ def _disambiguated_states(track):
     rigid body's true heading can't discontinuously flip by pi between
     consecutive (close in time) frames. So each frame's two candidates (its
     raw yaw, or that yaw + pi) are resolved by keeping whichever lands
-    closer to the *previous* frame's already-resolved heading -- the first
-    frame has no previous frame, so it's kept as-is. This also correctly
-    tracks a genuine large turn (which a single fixed reference for the
-    whole track cannot: once the turn exceeds ~90 degrees from that
-    reference, folding against it would incorrectly snap the far side of
-    the turn back, creating a fake jump at the point of sharpest turning).
+    closer to a reference heading, which then adapts halfway towards that
+    resolved value (an exponential moving average) -- the first frame has no
+    reference, so it's kept as-is and seeds the reference. This also
+    correctly tracks a genuine large turn (which a single fixed reference for
+    the whole track cannot: once the turn exceeds ~90 degrees from that
+    reference, folding against it would incorrectly snap the far side of the
+    turn back, creating a fake jump at the point of sharpest turning) -- a
+    real turn keeps moving further away frame after frame, dragging the
+    adapting reference along with it just as fast as the turn itself.
+
+    The reference adapts instead of snapping straight to the last resolved
+    frame (as a naive sequential comparison would) because a raw yaw that's a
+    fitting artifact isn't always cleanly ~pi off from the truth --
+    occasionally it's closer to ~pi/2 off (a bad box fit, not just a
+    symmetric-box ambiguity), which is a near coin-flip against a single
+    previous frame. A reference that snaps fully to whatever a single frame
+    resolved to lets one such coin-flip frame drag the reference onto the
+    wrong branch, which then permanently drags every later frame onto that
+    wrong branch too, since each one only ever compares against that (now
+    wrong) reference. A reference that only adapts halfway per frame needs
+    several consecutive frames pulling the same direction before it crosses
+    onto a new branch, so an isolated bad frame or two is absorbed as a local
+    blip instead of contaminating everything downstream.
     """
     boxes = sorted(track.boxes.values(), key=lambda b: b.timestamp)
     if not boxes:
@@ -92,11 +113,13 @@ def _disambiguated_states(track):
     poses = [np.array(box.pose) for box in boxes]
     yaws = [float(se3op.tran2vec(pose)[5, 0]) for pose in poses]
 
+    ref = yaws[0]
     resolved_yaws = [yaws[0]]
     for yaw in yaws[1:]:
-        prev = resolved_yaws[-1]
         flipped = yaw + np.pi
-        resolved_yaws.append(yaw if abs(_wrap(yaw - prev)) <= abs(_wrap(flipped - prev)) else flipped)
+        resolved = yaw if abs(_wrap(yaw - ref)) <= abs(_wrap(flipped - ref)) else flipped
+        resolved_yaws.append(resolved)
+        ref = ref + _DISAMBIGUATION_REF_GAIN * _wrap(resolved - ref)
 
     for box, pose, yaw, resolved_yaw in zip(boxes, poses, yaws, resolved_yaws):
         velocity = np.array(box.velocity)

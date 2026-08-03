@@ -128,6 +128,41 @@ class TestSequentialDisambiguation:
         jumps = np.abs(_wrap(np.diff(got)))
         assert jumps.max() < np.pi / 2
 
+    def test_brief_near_90_degree_bad_fit_doesnt_cause_lasting_flip(self):
+        # Regression test for a real track (id 2232 in a Boreas sequence): a
+        # short run of raw yaws that are ~90 degrees off from the track's
+        # true heading -- a bad box fit, not the usual +/- pi ambiguity --
+        # sits at a near coin-flip distance from *either* candidate relative
+        # to the single preceding frame. A naive "compare only to the last
+        # resolved frame" scheme can guess the wrong branch there and then
+        # never recover, since every later frame only ever compares against
+        # the (now permanently wrong) frame right before it -- producing a
+        # lasting ~180 degree heading flip for the rest of the track instead
+        # of a brief, local blip.
+        track = Track(track_id="1")
+        # Many frames on the true branch (~150 degrees), then 3 bad frames
+        # ~90 degrees off (~-118), then many more frames back on the true
+        # branch's other raw representation (~-28, i.e. 150 - 180) -- the
+        # exact pattern observed in the real track's raw detections.
+        yaws_deg = (
+            [154.9, 154.1, 153.7, 156.0, 154.7, 153.6, 151.8, 151.7, 151.2, 151.3]
+            + [-118.3, -118.3, -118.3]
+            + [-27.8, -27.8, -27.8, -27.8, -27.8, -27.8, -27.8, -27.8, -27.8, -27.8]
+        )
+        for i, yaw_d in enumerate(yaws_deg):
+            track.add_box(make_box(float(i), yaw=np.radians(yaw_d)))
+
+        states = list(_disambiguated_states(track))
+        got_deg = np.degrees([_wrap(yaw_of(pose)) for _, pose, _ in states])
+
+        # every frame outside the 3-frame bad-fit run lands on the same
+        # branch -- no lasting flip carried past the bad frames
+        before, after = got_deg[:10], got_deg[13:]
+        assert np.ptp(np.concatenate([before, after])) < 30
+        # the bad frames themselves are a local blip, not a match for either
+        # neighboring branch
+        assert np.all(np.abs(got_deg[10:13] - before[-1]) > 30)
+
 
 def make_straight_line_track(track_id, start_t, start_x, speed=1.0, duration=1.0):
     """A track moving at constant `speed` along world x, with a matching
